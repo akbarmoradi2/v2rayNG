@@ -97,7 +97,14 @@ No manual native-library copying is needed:
   amneziawg-go with it (internet needed for that one-time download).
   Prerequisites: the submodule checkout plus Android SDK platform 36 and
   NDK 26.1.10909125 (AGP can auto-download them when SDK licenses are
-  accepted); on Windows also Git for Windows, because the pinned submodule
+  accepted). A missing or partially installed pinned NDK is repaired
+  automatically: the build runs the SDK's own
+  `sdkmanager "ndk;26.1.10909125"` — bootstrapping the Android SDK
+  Command-line Tools first when the SDK lacks them — and verifies the
+  installed tools on disk before continuing; NDK `30.0.16248370` is never
+  silently substituted, and SDK licenses are never accepted on your behalf
+  (accept them in Android Studio if prompted). On Windows also Git for
+  Windows, because the pinned submodule
   ships only the Unix `gradlew` script (no `gradlew.bat`), which Gradle
   runs through Git Bash. `verifyAwgTunnelAar` additionally guards packaging and depends
   on the generation task, so verification never runs before generation.
@@ -135,7 +142,13 @@ The WireGuard tab runs the genuine AmneziaWG engine, not a reimplementation:
   (default and JetBrains Toolbox installs), `JAVA_HOME`, and common JDK
   locations — and pins the nested daemon to it with
   `-Dorg.gradle.java.home` so a `gradle.properties` override cannot put
-  an incompatible JDK back:
+  an incompatible JDK back. If discovery finds nothing (for example a
+  fresh Windows clone where Android Studio sits in a custom path), a
+  pinned Eclipse Temurin 21 (`jdk-21.0.13.1+2`) is downloaded from the
+  official adoptium/temurin21-binaries release, verified against its
+  published SHA-256, unpacked under the gitignored `.gradle/hardvpn/jdks/`
+  directory, and reused by later builds — the main Gradle daemon's JVM is
+  never changed:
 
   ```bash
   cd amneziawg-android
