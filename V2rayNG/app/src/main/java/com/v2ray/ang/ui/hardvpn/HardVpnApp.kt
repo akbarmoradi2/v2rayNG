@@ -43,6 +43,7 @@ fun HardVpnApp(
     viewModel: HardVpnViewModel,
     onConnectRequest: (ConfigDomain) -> Unit,
     onWireGuardConnectRequest: (String) -> Unit,
+    onWireGuardPickFile: () -> Unit,
     onDisconnect: () -> Unit,
     onImportClipboard: () -> Unit,
     onManualEntry: (EConfigType) -> Unit,
@@ -156,6 +157,7 @@ fun HardVpnApp(
                 HardVpnDestination.WireGuard -> WireGuardScreen(
                     state = state,
                     onImport = { name, text -> viewModel.importWireGuardConfig(name, text) },
+                    onPickFile = onWireGuardPickFile,
                     onConnect = { profileId -> onWireGuardConnectRequest(profileId) },
                     onDisconnect = { viewModel.disconnect() },
                     onDeleteProfile = { viewModel.deleteWireGuardProfile(it) },

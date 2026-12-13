@@ -486,10 +486,15 @@ class HardVpnRepository(private val app: AngApplication) {
         MmkvManager.encodeSettings(WG_PROFILES, JsonUtil.toJson(profiles.toTypedArray()))
     }
 
-    private fun wireGuardDir(): java.io.File =
-        java.io.File(app.filesDir, "wireguard").apply { mkdirs() }
-
-    private fun wireGuardFile(id: String) = java.io.File(wireGuardDir(), "$id.conf")
+    /**
+     * Encrypted configuration store: private keys are only ever persisted as
+     * AES/GCM ciphertext under an Android Keystore key (see WireGuardCrypto).
+     */
+    private val wireGuardStore by lazy {
+        WireGuardConfigStore(java.io.File(app.filesDir, "wireguard")) {
+            AndroidKeystoreKeyProvider.getOrCreateKey()
+        }
+    }
 
     /** Saves an already engine-validated configuration and returns its profile projection. */
     fun saveWireGuardProfile(name: String, configText: String, summary: WireGuardConfigSupport.Summary): WgProfileUi? {
@@ -501,25 +506,25 @@ class HardVpnRepository(private val app: AngApplication) {
             isAmnezia = summary.isAmnezia,
         )
         return try {
-            wireGuardFile(id).writeText(configText, Charsets.UTF_8)
+            wireGuardStore.save(id, configText)
             storeWireGuardProfiles(listOf(profile) + wireGuardProfiles())
             profile
         } catch (e: Exception) {
-            wireGuardFile(id).delete()
+            wireGuardStore.delete(id)
             null
         }
     }
 
-    /** Raw configuration text for [id], or null when the profile file is gone. Engine use only. */
+    /** Decrypted configuration text for [id], or null when unavailable/corrupted. Engine use only. */
     fun wireGuardConfigText(id: String): String? = try {
-        wireGuardFile(id).takeIf { it.isFile }?.readText(Charsets.UTF_8)
+        wireGuardStore.load(id)
     } catch (e: Exception) {
         null
     }
 
     fun removeWireGuardProfile(id: String) {
         storeWireGuardProfiles(wireGuardProfiles().filterNot { it.id == id })
-        wireGuardFile(id).delete()
+        wireGuardStore.delete(id)
     }
 
     // ------------------------------------------------------------------

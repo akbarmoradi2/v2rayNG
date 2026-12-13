@@ -105,8 +105,13 @@ The WireGuard tab runs the genuine AmneziaWG engine, not a reimplementation:
 - App-side integration is `ui/hardvpn/data/WireGuardEngine.kt` (thin wrapper
   over `org.amnezia.awg.backend.GoBackend` / `Config.parse`) plus the
   WireGuard section UI. Imported `.conf` files are validated by the genuine
-  AmneziaWG parser and stored verbatim in app-private storage; only the
-  profile name and structural metadata reach the UI.
+  AmneziaWG parser and stored **encrypted at rest**: AES-256/GCM ciphertext
+  (`files/wireguard/<id>.conf.enc`) under a non-exportable Android
+  Keystore key, so private keys never sit in plaintext files, preferences,
+  logs or UI state. Plaintext files written by the first WireGuard build
+  are migrated to encrypted storage on first load and then deleted.
+  License obligations for the AmneziaWG stack are documented in
+  `docs/AMNEZIAWG_LICENSES.md`.
 - Ownership: Android allows one VPN tunnel at a time. Connecting WireGuard
   first fully stops a running Xray (Home/Explore/Manual) connection through
   the existing coordinator, and vice versa. WARP auto-generation is deferred
