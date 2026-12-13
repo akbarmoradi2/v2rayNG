@@ -122,14 +122,20 @@ The WireGuard tab runs the genuine AmneziaWG engine, not a reimplementation:
   (commit `5c16489e2cd9ed3a0a7a27c7445bba5238132f86`), with its nested
   submodules (incl. `tunnel/tools/libwg-go`, i.e. amneziawg-go). Fetch with
   `git submodule update --init --recursive`.
-- Build the tunnel library once (requires JDK 17-24, Android SDK platform 36
+- Build the tunnel library once (requires JDK 17-23, Android SDK platform 36
   and NDK `26.1.10909125` — the versions the upstream project itself pins;
   its Go toolchain is downloaded automatically by the submodule's own
   `libwg-go` Makefile, no Go installation is required). The nested
-  submodule build uses Gradle 8.13, which cannot run on JDK 25+; the
-  `buildAwgTunnelAar` Gradle task therefore runs it with a JDK 17-24 home
-  (this daemon's JVM when compatible, otherwise the Android Studio JBR or
-  another located JDK 17-24) instead of blindly reusing a JDK 25 daemon:
+  submodule build uses Gradle 8.13, which cannot run on JDK 24+ (per
+  Gradle's compatibility matrix, running on Java 24 arrived in Gradle 8.14
+  and on Java 25 in Gradle 9.1.0); the `buildAwgTunnelAar` Gradle task
+  therefore runs it with a JDK 17-23 home — an explicit `AWG_JAVA_HOME`
+  Gradle property or environment variable wins first, otherwise this
+  daemon's JVM when it is JDK 17-23, then the Android Studio JBR
+  (default and JetBrains Toolbox installs), `JAVA_HOME`, and common JDK
+  locations — and pins the nested daemon to it with
+  `-Dorg.gradle.java.home` so a `gradle.properties` override cannot put
+  an incompatible JDK back:
 
   ```bash
   cd amneziawg-android
