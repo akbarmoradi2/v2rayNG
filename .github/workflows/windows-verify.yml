@@ -42,13 +42,23 @@ jobs:
         # Same package naming as the repository's existing build.yml.
         packages: 'platforms;android-37.0 platforms;android-36 build-tools;37.0.0 platform-tools ndk;30.0.16248370 ndk;26.1.10909125'
 
-    - name: Build AmneziaWG tunnel AAR (pinned submodule)
+    - name: Verify Gradle sync and automatic libv2ray.aar download
       shell: pwsh
       run: |
+        cd V2rayNG
+        .\gradlew.bat :app:downloadLibv2ray --stacktrace
+        if (-not (Test-Path app\libs\libv2ray.aar)) { Write-Error "libv2ray.aar was not downloaded automatically" }
+        Get-Item app\libs\libv2ray.aar | Select-Object Name, Length
+        # Second invocation must skip the download (valid AAR already present).
+        .\gradlew.bat :app:downloadLibv2ray --stacktrace
+
+    - name: Build AmneziaWG tunnel AAR (pinned submodule)
+      shell: bash
+      run: |
         cd amneziawg-android
-        .\gradlew.bat :tunnel:assembleRelease
+        ./gradlew :tunnel:assembleRelease --stacktrace
         cd ..
-        Copy-Item amneziawg-android\tunnel\build\outputs\aar\tunnel-release.aar V2rayNG\app\libs\amneziawg-tunnel.aar
+        cp amneziawg-android/tunnel/build/outputs/aar/tunnel-release.aar V2rayNG/app/libs/amneziawg-tunnel.aar
 
     - name: Build HEV libraries
       shell: bash
