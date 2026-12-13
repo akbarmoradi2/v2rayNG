@@ -76,7 +76,13 @@ jobs:
       shell: pwsh
       run: |
         cd V2rayNG
-        .\gradlew.bat :app:assembleFdroidDebug --stacktrace
+        .\gradlew.bat :app:assembleFdroidDebug --stacktrace 2>&1 | Tee-Object -FilePath gradle-build.log
+        if ($LASTEXITCODE -ne 0) {
+          # Surface the failure tail as check annotations (log files are not
+          # always downloadable from every environment).
+          Get-Content gradle-build.log -Tail 45 | ForEach-Object { Write-Host "::error::$($_.Substring(0, [Math]::Min(250, $_.Length)))" }
+          exit $LASTEXITCODE
+        }
 
     - name: Verify results
       shell: pwsh
