@@ -122,10 +122,14 @@ The WireGuard tab runs the genuine AmneziaWG engine, not a reimplementation:
   (commit `5c16489e2cd9ed3a0a7a27c7445bba5238132f86`), with its nested
   submodules (incl. `tunnel/tools/libwg-go`, i.e. amneziawg-go). Fetch with
   `git submodule update --init --recursive`.
-- Build the tunnel library once (requires JDK 21, Android SDK platform 36
+- Build the tunnel library once (requires JDK 17-24, Android SDK platform 36
   and NDK `26.1.10909125` — the versions the upstream project itself pins;
   its Go toolchain is downloaded automatically by the submodule's own
-  `libwg-go` Makefile, no Go installation is required):
+  `libwg-go` Makefile, no Go installation is required). The nested
+  submodule build uses Gradle 8.13, which cannot run on JDK 25+; the
+  `buildAwgTunnelAar` Gradle task therefore runs it with a JDK 17-24 home
+  (this daemon's JVM when compatible, otherwise the Android Studio JBR or
+  another located JDK 17-24) instead of blindly reusing a JDK 25 daemon:
 
   ```bash
   cd amneziawg-android

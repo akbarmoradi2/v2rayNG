@@ -221,13 +221,25 @@ fun resolveSdkDir(): File? {
     return defaults.map { File(it) }.firstOrNull { it.isDirectory }
 }
 
-/** A directory only counts as an NDK when it really contains the NDK tools. */
-fun isValidNdkDir(dir: File): Boolean =
-    dir.isDirectory &&
-        (dir.resolve("source.properties").isFile ||
-            dir.resolve("build/ndk-build").isFile ||
-            dir.resolve("build/ndk-build.cmd").isFile ||
-            dir.resolve("ndk-build.cmd").isFile)
+/**
+ * A directory only counts as an NDK when it really contains the NDK tools:
+ * the `ndk-build` entry point (at the NDK root or under `build/`, layout
+ * varies by NDK release), the `source.properties` package marker, or the
+ * LLVM toolchain that every real NDK ships. Path segments are chained with
+ * separate `resolve()` calls rather than embedded in one child string, so
+ * Windows path handling never sees a mixed-separator child path.
+ */
+fun isValidNdkDir(dir: File): Boolean {
+    if (!dir.isDirectory) return false
+    val buildDir = dir.resolve("build")
+    val hasNdkBuild = dir.resolve("ndk-build").isFile ||
+        dir.resolve("ndk-build.cmd").isFile ||
+        buildDir.resolve("ndk-build").isFile ||
+        buildDir.resolve("ndk-build.cmd").isFile
+    if (hasNdkBuild) return true
+    if (dir.resolve("source.properties").isFile) return true
+    return dir.resolve("toolchains").resolve("llvm").resolve("prebuilt").isDirectory
+}
 
 /** Side-by-side NDK versions installed under <sdk>/ndk (for diagnostics). */
 fun installedNdkVersions(sdk: File?): List<String> =
@@ -249,7 +261,7 @@ fun installedNdkVersions(sdk: File?): List<String> =
 fun resolveNdkDir(): File? {
     val sdk = resolveSdkDir()
     if (sdk != null) {
-        val pinned = sdk.resolve("ndk/$pinnedNdkVersion")
+        val pinned = sdk.resolve("ndk").resolve(pinnedNdkVersion)
         if (isValidNdkDir(pinned)) return pinned
     }
     val env = System.getenv("NDK_HOME")
@@ -277,6 +289,78 @@ fun findGitBash(): File? {
         "C:/Program Files/Git/usr/bin/bash.exe",
         "C:/Program Files (x86)/Git/bin/bash.exe",
     ).map { File(it) }.firstOrNull { it.isFile }
+}
+
+/** Major version from a `java.version` string ("25.0.4" -> 25, "17.0.9" -> 17, "1.8.0_292" -> 8). */
+fun javaMajorVersion(version: String?): Int? {
+    val parts = version?.trim()?.split('.', '_', '-')?.mapNotNull { it.toIntOrNull() }
+        ?: return null
+    if (parts.isEmpty()) return null
+    return if (parts[0] == 1 && parts.size > 1) parts[1] else parts[0]
+}
+
+/** Major JDK version from a JDK home's `release` file, when readable. */
+fun jdkMajorVersion(jdkHome: File): Int? {
+    val release = jdkHome.resolve("release")
+    if (!release.isFile) return null
+    return try {
+        release.readLines().firstOrNull { it.startsWith("JAVA_VERSION=") }
+            ?.substringAfter('=')
+            ?.trim()
+            ?.trim('"')
+            ?.let { javaMajorVersion(it) }
+    } catch (e: Exception) {
+        null
+    }
+}
+
+/**
+ * A JDK home usable for the nested AmneziaWG Gradle 8.13 build: it must
+ * contain a `java` binary and be JDK 17-24. Gradle 8.13 cannot run on
+ * JDK 25+ (JDK 25 support arrived in Gradle 9.0), while AGP 8.13.0
+ * requires JDK 17+.
+ */
+fun isCompatibleJdkHome(jdkHome: File): Boolean {
+    if (!jdkHome.isDirectory) return false
+    val hasJava = jdkHome.resolve("bin/java").isFile || jdkHome.resolve("bin/java.exe").isFile
+    if (!hasJava) return false
+    val major = jdkMajorVersion(jdkHome) ?: return false
+    return major in 17..24
+}
+
+/**
+ * A JDK 17-24 home for the nested AmneziaWG Gradle 8.13 build, when one can
+ * be located. Searches, in order: this daemon's own JVM (the common case,
+ * when it is JDK 17-24), the Android Studio bundled JBR (JDK 17 or 21,
+ * present whenever Android Studio is installed), the JAVA_HOME environment
+ * variable, then common JDK install locations. Each candidate is validated
+ * by its `release` file, so a JDK 25 installation is never selected.
+ */
+fun findCompatibleJdk(): File? {
+    val candidates = mutableListOf<File>()
+    System.getProperty("java.home")?.takeIf { it.isNotBlank() }?.let { candidates += File(it) }
+    val os = System.getProperty("os.name").lowercase()
+    if (os.contains("win")) {
+        candidates += File("C:/Program Files/Android/Android Studio/jbr")
+        System.getenv("ProgramFiles")?.let { candidates += File(it, "Android/Android Studio/jbr") }
+        candidates += File("C:/Program Files (x86)/Android/Android Studio/jbr")
+    } else if (os.contains("mac")) {
+        candidates += File("/Applications/Android Studio.app/Contents/jbr/Contents/Home")
+    } else {
+        candidates += File("/opt/android-studio/jbr")
+        candidates += File("/usr/local/android-studio/jbr")
+    }
+    System.getenv("JAVA_HOME")?.takeIf { it.isNotBlank() }?.let { candidates += File(it) }
+    if (os.contains("win")) {
+        val programFiles = System.getenv("ProgramFiles") ?: "C:/Program Files"
+        listOf("Java", "Eclipse Adoptium", "Microsoft", "Zulu", "Amazon Corretto", "BellSoft")
+            .forEach { vendor ->
+                File(programFiles, vendor).listFiles()
+                    ?.filter { it.isDirectory }
+                    ?.forEach { candidates += it }
+            }
+    }
+    return candidates.firstOrNull { isCompatibleJdkHome(it) }
 }
 
 // Automatic HEV native-library provisioning.
@@ -310,11 +394,21 @@ val buildHevJniLibs by tasks.registering(Exec::class) {
         val ndk = resolveNdkDir() ?: run {
             val sdk = resolveSdkDir()
             val found = installedNdkVersions(sdk)
+            val pinnedPresent = found.contains(pinnedNdkVersion)
             throw GradleException(
                 "Android NDK $pinnedNdkVersion not found. Searched: \$NDK_HOME, " +
                     "<sdk>/ndk/$pinnedNdkVersion and <sdk>/ndk-bundle" +
                     (if (sdk != null) " under SDK at $sdk" else " (no Android SDK directory could be resolved)") +
-                    (if (found.isNotEmpty()) ". Other NDK version(s) installed but not used: $found" else "") +
+                    (if (pinnedPresent) {
+                        ". A $pinnedNdkVersion directory exists under <sdk>/ndk but " +
+                            "does not contain the NDK tools (ndk-build / " +
+                            "source.properties / LLVM toolchain); the installation " +
+                            "may be incomplete."
+                    } else if (found.isNotEmpty()) {
+                        ". NDK version(s) found under <sdk>/ndk but not used: $found"
+                    } else {
+                        ""
+                    }) +
                     ". Install the pinned NDK once via Android Studio > SDK Manager > " +
                     "SDK Tools > NDK (Side by side) $pinnedNdkVersion, or from a terminal: " +
                     "sdkmanager \"ndk;$pinnedNdkVersion\" (accept the SDK licenses when " +
@@ -547,21 +641,36 @@ val buildAwgTunnelAar by tasks.registering(Exec::class) {
         }
         // Environment for the nested Gradle process. Exec inherits this
         // process's environment, but two values are pinned explicitly:
-        // - JAVA_HOME: the Gradle daemon's own JVM (java.home). The Unix
-        //   gradlew script dies with "JAVA_HOME is not set and no 'java'
-        //   command could be found" when neither JAVA_HOME nor a PATH java
-        //   reaches the Git Bash/sh child — the normal case when Android
-        //   Studio (which uses its bundled JBR) launched Gradle. The
-        //   script itself converts this Windows path via cygpath on MSYS.
+        // - JAVA_HOME: a JDK 17-24 home for the nested Gradle 8.13 process.
+        //   The pinned submodule uses Gradle 8.13, which cannot run on
+        //   JDK 25+ (JDK 25 support arrived in Gradle 9.0): on JDK 25.0.4
+        //   the nested build fails during configuration with the bare
+        //   version string ("What went wrong: 25.0.4"). This project's
+        //   daemon (Gradle 9.8.2) may itself run on JDK 25, so the
+        //   daemon's JVM is only reused when it is JDK 17-24; otherwise a
+        //   compatible JDK is located (Android Studio JBR, JAVA_HOME,
+        //   common install locations). The Unix gradlew script dies with
+        //   "JAVA_HOME is not set and no 'java' command could be found"
+        //   when neither JAVA_HOME nor a PATH java reaches the Git
+        //   Bash/sh child, and it converts this Windows path via cygpath
+        //   on MSYS.
         // - ANDROID_HOME: the SDK resolved here, when the environment does
         //   not already provide one, so the submodule build uses the same
         //   SDK as this project (its settings pin SDK platform 36 / NDK
         //   26.1.10909125, which AGP resolves from this SDK). No Go check
         //   belongs here: the submodule's libwg-go Makefile downloads its
         //   pinned Go toolchain itself.
-        System.getProperty("java.home")?.takeIf { it.isNotBlank() }?.let {
-            environment("JAVA_HOME", it)
-        }
+        val nestedJavaHome = findCompatibleJdk()?.absolutePath ?: throw GradleException(
+            "No JDK 17-24 found for the AmneziaWG submodule build. The pinned " +
+                "amneziawg-android submodule uses Gradle 8.13, which cannot run " +
+                "on JDK 25+ (this project's Gradle 9.8.2 daemon may run on " +
+                "JDK 25, but the nested Gradle 8.13 build cannot; it fails " +
+                "with the bare JDK version string, e.g. \"25.0.4\"). Install " +
+                "JDK 17 or 21 (Android Studio's bundled JBR qualifies), or " +
+                "set JAVA_HOME to a JDK 17-24 installation, then rebuild. " +
+                "No manual AAR build or copying is needed afterwards."
+        )
+        environment("JAVA_HOME", nestedJavaHome)
         if (System.getenv("ANDROID_HOME") == null && System.getenv("ANDROID_SDK_ROOT") == null) {
             val sdkDir = resolveSdkDir()
             if (sdkDir != null) {
