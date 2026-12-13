@@ -364,17 +364,33 @@ fun extractZipEntries(zip: ZipFile, destDir: File) {
 }
 
 /**
+ * The pinned Command-line Tools archive identity. Google's repository
+ * manifest (https://dl.google.com/android/repository/repository2-3.xml,
+ * remotePackage path="cmdline-tools", version 22.0, windows archive)
+ * publishes exactly one checksum for this file — a SHA-1 — and no SHA-256
+ * for it exists in any Google-published source (the manifest carries only
+ * `checksum type="sha1"` entries and a `.sha256` sidecar does not exist),
+ * so no SHA-256 is invented here. The pinned digest below is Google's own
+ * manifest value for these exact bytes (size 155655386) — the same
+ * integrity anchor Google's sdkmanager relies on for every package it
+ * installs, including the pinned NDK later in this build.
+ */
+val pinnedCmdlineToolsZip = "commandlinetools-win-15859902_latest.zip"
+val pinnedCmdlineToolsSha1 = "b9862337a13e2809a5159dc3a08d058091bd59f6"
+
+/**
  * sdkmanager for a candidate SDK, bootstrapping the official Android SDK
  * Command-line Tools on Windows when the SDK has none: the archive comes
- * from Google's own repository and is accepted only if it really contains
- * bin/sdkmanager.bat. Success is never claimed from the download alone —
- * installPinnedNdk re-verifies the NDK tools on disk afterwards.
+ * from Google's own repository, its SHA-1 is verified against Google's
+ * published manifest digest before the ZIP is opened, and it must really
+ * contain bin/sdkmanager.bat. Success is never claimed from the download
+ * alone — installPinnedNdk re-verifies the NDK tools on disk afterwards.
  */
 fun ensureSdkManager(sdk: File): File? {
     findSdkManager(sdk)?.let { return it }
     val isWin = System.getProperty("os.name").lowercase().contains("win")
     if (!isWin) return null
-    val url = "https://dl.google.com/android/repository/commandlinetools-win-15859902_latest.zip"
+    val url = "https://dl.google.com/android/repository/$pinnedCmdlineToolsZip"
     val downloadDir = repoRootDir.resolve(".gradle/hardvpn")
     val zip = downloadDir.resolve("commandlinetools-win.zip")
     val extractDir = sdk.resolve(".hardvpn-cmdline-tmp")
@@ -393,6 +409,27 @@ fun ensureSdkManager(sdk: File): File? {
         }
         if (zip.length() < 50_000_000) {
             throw GradleException("downloaded archive is only ${zip.length()} bytes")
+        }
+        // Cryptographic integrity check against Google's own manifest digest,
+        // strictly before the archive is opened or extracted: a mismatch
+        // deletes the file and aborts the bootstrap.
+        val digest = MessageDigest.getInstance("SHA-1")
+        zip.inputStream().use { input ->
+            val buffer = ByteArray(1 shl 16)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        val actualSha1 = digest.digest().joinToString("") { "%02x".format(it) }
+        if (!actualSha1.equals(pinnedCmdlineToolsSha1, ignoreCase = true)) {
+            zip.delete()
+            throw GradleException(
+                "Checksum mismatch for $pinnedCmdlineToolsZip: Google's repository " +
+                    "manifest SHA-1 is $pinnedCmdlineToolsSha1, the download hashed to " +
+                    "$actualSha1 — rejected and the archive was deleted"
+            )
         }
         ZipFile(zip).use { z ->
             if (z.entries().asSequence().none { it.name.endsWith("bin/sdkmanager.bat") }) {
