@@ -1,6 +1,7 @@
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Properties
 import java.util.zip.ZipFile
 
 plugins {
@@ -173,32 +174,91 @@ android {
 /** Repository root: the :app project directory is <repo>/V2rayNG/app. */
 val repoRootDir: File = layout.projectDirectory.asFile.parentFile.parentFile
 
-/** Android SDK directory from the environment or local.properties, when known. */
-fun resolveSdkDir(): File? {
-    val env = System.getenv("ANDROID_HOME") ?: System.getenv("ANDROID_SDK_ROOT")
-    if (!env.isNullOrBlank()) return File(env)
-    val localProps = layout.projectDirectory.file("local.properties").asFile
-    if (!localProps.isFile) return null
-    val raw = localProps.readLines()
-        .firstOrNull { it.trim().startsWith("sdk.dir=") }
-        ?.substringAfter("sdk.dir=")?.trim()
-        ?.replace("\\:", ":")?.replace("\\\\", "\\")
-        ?: return null
-    return if (raw.isBlank()) null else File(raw)
-}
+/** Pinned NDK version (the AmneziaWG submodule's settings.gradle.kts pins the same). */
+val pinnedNdkVersion = "26.1.10909125"
 
 /**
- * NDK directory for native builds: $NDK_HOME when set, else the pinned NDK
- * inside the SDK, else the newest NDK installed under <sdk>/ndk.
+ * Android SDK directory, in priority order: $ANDROID_HOME, $ANDROID_SDK_ROOT,
+ * `sdk.dir` from local.properties, then the per-OS default SDK location.
+ *
+ * local.properties is written by Android Studio at the *project root*
+ * (V2rayNG/), not inside the :app module directory — looking only in the
+ * module directory (the previous behavior) missed it whenever the
+ * environment variables were unset, which is the normal Android Studio
+ * case. The file is parsed as a real properties file so its escaped
+ * Windows paths (sdk.dir=C\:\\Users\\...) decode correctly.
+ */
+fun resolveSdkDir(): File? {
+    val env = System.getenv("ANDROID_HOME") ?: System.getenv("ANDROID_SDK_ROOT")
+    if (!env.isNullOrBlank() && File(env).isDirectory) return File(env)
+    val projectDir = layout.projectDirectory.asFile
+    val localPropsFiles = listOf(
+        projectDir.resolve("local.properties"),
+        projectDir.parentFile.resolve("local.properties"),
+        repoRootDir.resolve("local.properties"),
+    )
+    for (propsFile in localPropsFiles) {
+        if (!propsFile.isFile) continue
+        val sdkDir = try {
+            val props = Properties()
+            propsFile.inputStream().use { props.load(it) }
+            props.getProperty("sdk.dir")?.trim()
+        } catch (e: Exception) {
+            null
+        }
+        if (!sdkDir.isNullOrBlank() && File(sdkDir).isDirectory) return File(sdkDir)
+    }
+    val home = System.getProperty("user.home").orEmpty()
+    val os = System.getProperty("os.name").lowercase()
+    val defaults = when {
+        os.contains("win") -> listOfNotNull(
+            System.getenv("LOCALAPPDATA")?.let { "$it/Android/Sdk" },
+            "$home/AppData/Local/Android/Sdk",
+        )
+        os.contains("mac") -> listOf("$home/Library/Android/sdk")
+        else -> listOf("$home/Android/Sdk", "$home/Android/sdk")
+    }
+    return defaults.map { File(it) }.firstOrNull { it.isDirectory }
+}
+
+/** A directory only counts as an NDK when it really contains the NDK tools. */
+fun isValidNdkDir(dir: File): Boolean =
+    dir.isDirectory &&
+        (dir.resolve("source.properties").isFile ||
+            dir.resolve("build/ndk-build").isFile ||
+            dir.resolve("build/ndk-build.cmd").isFile ||
+            dir.resolve("ndk-build.cmd").isFile)
+
+/** Side-by-side NDK versions installed under <sdk>/ndk (for diagnostics). */
+fun installedNdkVersions(sdk: File?): List<String> =
+    sdk?.resolve("ndk")?.listFiles()
+        ?.filter { it.isDirectory }?.map { it.name }?.sorted()
+        .orEmpty()
+
+/**
+ * NDK directory for native builds, in priority order: the pinned
+ * side-by-side NDK (<sdk>/ndk/26.1.10909125) whenever it is installed —
+ * so native builds receive exactly the pinned toolchain even if
+ * $NDK_HOME happens to point at a different NDK — then a valid
+ * $NDK_HOME (an explicit user setting), then the legacy
+ * <sdk>/ndk-bundle layout. Any other side-by-side version is
+ * deliberately NOT selected silently — the pinned version is what the
+ * AmneziaWG submodule itself builds with, and picking a different one
+ * would trade a clear error for an untested toolchain.
  */
 fun resolveNdkDir(): File? {
+    val sdk = resolveSdkDir()
+    if (sdk != null) {
+        val pinned = sdk.resolve("ndk/$pinnedNdkVersion")
+        if (isValidNdkDir(pinned)) return pinned
+    }
     val env = System.getenv("NDK_HOME")
-    if (!env.isNullOrBlank() && File(env).isDirectory) return File(env)
-    val sdk = resolveSdkDir() ?: return null
-    val pinned = sdk.resolve("ndk/26.1.10909125")
-    if (pinned.isDirectory) return pinned
-    return sdk.resolve("ndk").listFiles()
-        ?.filter { it.isDirectory }?.maxByOrNull { it.name }
+    if (!env.isNullOrBlank() && isValidNdkDir(File(env))) return File(env)
+    if (sdk != null) {
+        val legacy = sdk.resolve("ndk-bundle")
+        if (isValidNdkDir(legacy)) return legacy
+    }
+    return null
 }
 
 /** Packaged ABIs, honoring the same ABI_FILTERS override as the android block. */
@@ -247,13 +307,21 @@ val buildHevJniLibs by tasks.registering(Exec::class) {
                 "Clone with submodules: git clone --recurse-submodules, or run " +
                 "git submodule update --init --recursive."
         }
-        val ndk = resolveNdkDir() ?: throw GradleException(
-            "Android NDK not found. Building the HEV native libraries requires an " +
-                "Android SDK with an NDK installed (NDK 26.1.10909125 recommended; " +
-                "install it via Android Studio > SDK Manager > SDK Tools > NDK (Side " +
-                "by side)), or NDK_HOME pointing at an NDK. No manual native build " +
-                "or copying is needed once the NDK exists."
-        )
+        val ndk = resolveNdkDir() ?: run {
+            val sdk = resolveSdkDir()
+            val found = installedNdkVersions(sdk)
+            throw GradleException(
+                "Android NDK $pinnedNdkVersion not found. Searched: \$NDK_HOME, " +
+                    "<sdk>/ndk/$pinnedNdkVersion and <sdk>/ndk-bundle" +
+                    (if (sdk != null) " under SDK at $sdk" else " (no Android SDK directory could be resolved)") +
+                    (if (found.isNotEmpty()) ". Other NDK version(s) installed but not used: $found" else "") +
+                    ". Install the pinned NDK once via Android Studio > SDK Manager > " +
+                    "SDK Tools > NDK (Side by side) $pinnedNdkVersion, or from a terminal: " +
+                    "sdkmanager \"ndk;$pinnedNdkVersion\" (accept the SDK licenses when " +
+                    "prompted; Gradle cannot accept them for you). No manual native " +
+                    "build or copying is needed once the pinned NDK exists."
+            )
+        }
         environment("NDK_HOME", ndk.absolutePath.replace('\\', '/'))
         if (isWindows) {
             val bash = findGitBash() ?: throw GradleException(
@@ -438,26 +506,62 @@ val buildAwgTunnelAar by tasks.registering(Exec::class) {
     onlyIf { !isValidAwgAar(awgAarFile.asFile) }
     workingDir(awgSubmoduleDir)
     val isWindows = System.getProperty("os.name").lowercase().contains("win")
-    // Capture the submodule build output to a log file inside the command
-    // itself, so a failure can be reported precisely (below) instead of
-    // surfacing as a bare non-zero exit value.
-    if (isWindows) {
-        commandLine("cmd", "/c", "gradlew.bat :tunnel:assembleRelease > awg-build-task.log 2>&1")
-    } else {
-        commandLine("sh", "-c", "./gradlew :tunnel:assembleRelease > awg-build-task.log 2>&1")
-    }
     isIgnoreExitValue = true
     doFirst {
-        check(awgSubmoduleDir.resolve("tunnel/build.gradle.kts").isFile) {
-            "amneziawg-android submodule not found at $awgSubmoduleDir. " +
+        check(
+            awgSubmoduleDir.resolve("tunnel/build.gradle.kts").isFile &&
+                awgSubmoduleDir.resolve("gradlew").isFile
+        ) {
+            "amneziawg-android submodule not found (or incomplete) at $awgSubmoduleDir. " +
                 "Clone with submodules: git clone --recurse-submodules, or run " +
                 "git submodule update --init --recursive."
         }
-        // The submodule build needs the same SDK as this project: hand it the
-        // SDK location when the environment does not already provide one.
-        // (Its own settings pin SDK platform 36 / NDK 26.1.10909125, which AGP
-        // resolves from this SDK.) No Go check belongs here: the submodule's
-        // libwg-go Makefile downloads its pinned Go toolchain itself.
+        // The pinned submodule ships ONLY the Unix `gradlew` script — there is
+        // no gradlew.bat in the upstream repository (verified in its git
+        // index), so invoking `gradlew.bat` through cmd fails on Windows with
+        // "'gradlew.bat' is not recognized as an internal or external
+        // command". The wrapper script is therefore run through a shell on
+        // every OS: sh elsewhere, Git Bash on Windows (the same prerequisite
+        // the HEV build already needs). Output is captured into a log file
+        // inside the command itself, so a failure can be reported precisely
+        // (below) instead of surfacing as a bare non-zero exit value.
+        if (isWindows) {
+            val bash = findGitBash() ?: throw GradleException(
+                "Git Bash (bash.exe) not found. The AmneziaWG submodule ships only " +
+                    "the Unix gradlew script (no gradlew.bat), which Windows cannot " +
+                    "run directly; install Git for Windows " +
+                    "(https://git-scm.com/download/win) or add bash.exe to PATH. " +
+                    "No manual AAR build or copying is needed afterwards."
+            )
+            // `bash ./gradlew` (not `./gradlew`): a Windows checkout may not
+            // carry the script's executable bit, and Git Bash honors it.
+            commandLine(
+                bash.absolutePath, "-c",
+                "bash ./gradlew :tunnel:assembleRelease > awg-build-task.log 2>&1",
+            )
+        } else {
+            commandLine(
+                "sh", "-c",
+                "./gradlew :tunnel:assembleRelease > awg-build-task.log 2>&1",
+            )
+        }
+        // Environment for the nested Gradle process. Exec inherits this
+        // process's environment, but two values are pinned explicitly:
+        // - JAVA_HOME: the Gradle daemon's own JVM (java.home). The Unix
+        //   gradlew script dies with "JAVA_HOME is not set and no 'java'
+        //   command could be found" when neither JAVA_HOME nor a PATH java
+        //   reaches the Git Bash/sh child — the normal case when Android
+        //   Studio (which uses its bundled JBR) launched Gradle. The
+        //   script itself converts this Windows path via cygpath on MSYS.
+        // - ANDROID_HOME: the SDK resolved here, when the environment does
+        //   not already provide one, so the submodule build uses the same
+        //   SDK as this project (its settings pin SDK platform 36 / NDK
+        //   26.1.10909125, which AGP resolves from this SDK). No Go check
+        //   belongs here: the submodule's libwg-go Makefile downloads its
+        //   pinned Go toolchain itself.
+        System.getProperty("java.home")?.takeIf { it.isNotBlank() }?.let {
+            environment("JAVA_HOME", it)
+        }
         if (System.getenv("ANDROID_HOME") == null && System.getenv("ANDROID_SDK_ROOT") == null) {
             val sdkDir = resolveSdkDir()
             if (sdkDir != null) {

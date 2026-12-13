@@ -97,7 +97,9 @@ No manual native-library copying is needed:
   amneziawg-go with it (internet needed for that one-time download).
   Prerequisites: the submodule checkout plus Android SDK platform 36 and
   NDK 26.1.10909125 (AGP can auto-download them when SDK licenses are
-  accepted). `verifyAwgTunnelAar` additionally guards packaging and depends
+  accepted); on Windows also Git for Windows, because the pinned submodule
+  ships only the Unix `gradlew` script (no `gradlew.bat`), which Gradle
+  runs through Git Bash. `verifyAwgTunnelAar` additionally guards packaging and depends
   on the generation task, so verification never runs before generation.
   Building manually as described below is still possible but not required.
 
