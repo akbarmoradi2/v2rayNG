@@ -93,8 +93,13 @@ jobs:
           # Surface the interesting failure lines as check annotations (log
           # files are not always downloadable from every environment).
           $interesting = Select-String -Path gradle-build.log -Pattern 'FAILURE|What went wrong|Execution failed|error|Error|CMake|ninja|\.go:|e: file|Unresolved|Cannot |Caused by|GradleException|check:' |
-            Select-Object -First 40 | ForEach-Object { $_.Line }
+            Select-Object -First 20 | ForEach-Object { $_.Line }
           $interesting | ForEach-Object { Write-Host "::error::$($_.Substring(0, [Math]::Min(250, $_.Length)))" }
+          # The AmneziaWG task captures its submodule build log; emit its tail too.
+          $awgLog = "..\amneziawg-android\awg-build-task.log"
+          if (Test-Path $awgLog) {
+            Get-Content $awgLog -Tail 25 | ForEach-Object { Write-Host "::error::AWGLOG $($_.Substring(0, [Math]::Min(240, $_.Length)))" }
+          }
           exit $LASTEXITCODE
         }
 
