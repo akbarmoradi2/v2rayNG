@@ -94,6 +94,19 @@ class WireGuardCryptoStoreTest {
     }
 
     @Test
+    fun failedMigrationReturnsUnavailableAndKeepsTheOnlyCopy() {
+        // Legacy plaintext exists, but encryption is unavailable (key provider throws).
+        File(dir, "old.conf").writeText(config, Charsets.UTF_8)
+        val failing = WireGuardConfigStore(dir) { throw IllegalStateException("keystore unavailable") }
+        assertNull(failing.load("old"), "failed migration must be explicitly unavailable, never plaintext-as-success")
+        assertTrue(File(dir, "old.conf").exists(), "the user's only copy must be preserved for recovery")
+        assertEquals(config, File(dir, "old.conf").readText(Charsets.UTF_8))
+        // Recovery: once the key works again, the same file migrates and loads.
+        assertEquals(config, store().load("old"))
+        assertFalse(File(dir, "old.conf").exists())
+    }
+
+    @Test
     fun deleteRemovesEncryptedAndLegacyFiles() {
         store().save("p1", config)
         File(dir, "p1.conf").writeText("stale", Charsets.UTF_8)

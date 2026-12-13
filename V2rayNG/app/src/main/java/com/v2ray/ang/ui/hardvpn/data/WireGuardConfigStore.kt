@@ -13,9 +13,14 @@ import javax.crypto.SecretKey
  * unit-testable on the JVM.
  *
  * Migration: the first HardVPN WireGuard build stored plaintext `<id>.conf`
- * files. When such a file is loaded, it is transparently re-encrypted and the
- * plaintext copy deleted; a file that is neither valid ciphertext nor a
- * recognizable legacy configuration is reported as unavailable.
+ * files. When such a file is loaded, it is re-encrypted and the plaintext copy
+ * deleted — but only after the encrypted write has succeeded. If encryption
+ * or persistence fails, [load] returns null (explicitly unavailable) and the
+ * legacy plaintext file is **kept on disk untouched**: it is the user's only
+ * copy, so it is never deleted on a failed migration, and its contents are
+ * never handed to the normal application flow as if migration had succeeded.
+ * The next load retries the migration (e.g. once the Keystore is available
+ * again), so recovery needs no user action beyond retrying.
  */
 class WireGuardConfigStore(
     private val dir: File,
@@ -66,12 +71,16 @@ class WireGuardConfigStore(
             }
             if (!text.contains("[Interface]")) return null
             // One-time migration of the plaintext file to encrypted storage.
-            try {
+            // Only a successful encrypted write (which also deletes the legacy
+            // file) makes the configuration available; on any failure the
+            // result is explicitly unavailable and the legacy copy is kept
+            // untouched on disk for a later retry — never silently used.
+            return try {
                 save(id, text)
+                text
             } catch (e: Exception) {
-                // Keep returning the text this once; migration retried next load.
+                null
             }
-            return text
         }
         return null
     }

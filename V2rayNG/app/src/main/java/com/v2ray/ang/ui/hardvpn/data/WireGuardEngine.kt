@@ -65,12 +65,19 @@ class WireGuardEngine(context: Context) {
         return state
     }
 
-    /** Backend-reported state; DOWN when the query itself fails. */
-    fun isUp(): Boolean = try {
-        backend.getState(tunnel) == Tunnel.State.UP
+    /**
+     * Backend-reported tunnel state as an explicit tri-state.
+     *
+     * A failed query is [TunnelState.UNKNOWN], never DOWN: callers must not
+     * treat "could not ask" as "the tunnel stopped", because starting another
+     * VPN engine while this tunnel might still hold the Android VPN slot
+     * would break the single-owner invariant.
+     */
+    fun state(): TunnelState = try {
+        resolveState { backend.getState(tunnel) }
     } catch (e: Exception) {
         LogUtil.e(AppConfig.TAG, "AmneziaWG state query failed", e)
-        false
+        TunnelState.UNKNOWN
     }
 
     /**
@@ -84,8 +91,25 @@ class WireGuardEngine(context: Context) {
         -1L
     }
 
+    /** Explicit backend state; UNKNOWN blocks any other VPN engine from starting. */
+    enum class TunnelState { UP, DOWN, UNKNOWN }
+
     companion object {
         /** Single fixed tunnel name (must match Tunnel.NAME_PATTERN, max 15 chars). */
         const val TUNNEL_NAME = "hardvpn"
+
+        /**
+         * Maps a backend state query to [TunnelState]. Any exception from the
+         * query — including a backend that is not ready yet — maps to UNKNOWN,
+         * never to DOWN. Pure and unit-testable.
+         */
+        fun resolveState(query: () -> Tunnel.State): TunnelState = try {
+            when (query()) {
+                Tunnel.State.UP -> TunnelState.UP
+                else -> TunnelState.DOWN
+            }
+        } catch (e: Exception) {
+            TunnelState.UNKNOWN
+        }
     }
 }

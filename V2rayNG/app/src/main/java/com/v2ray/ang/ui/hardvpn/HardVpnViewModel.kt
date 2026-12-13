@@ -245,7 +245,19 @@ class HardVpnViewModel(application: Application) : AndroidViewModel(application)
         // Central mutual exclusion: a connection owned by another section must be fully
         // stopped (confirmed by the daemon's stopped state) before this one may start.
         // A running WireGuard tunnel holds the same single Android VPN slot, so it is
-        // stopped through its own backend first in that case.
+        // stopped through its own backend first in that case. The backend is asked
+        // directly (not just the UI flag): UP *or UNKNOWN* blocks Xray until the
+        // tunnel's termination is positively confirmed DOWN.
+        val wireGuardState = withContext(Dispatchers.IO) { wireGuardEngine.state() }
+        if (wireGuardState != WireGuardEngine.TunnelState.DOWN) {
+            stopWireGuardAndAwait()
+            if (!HardVpnConnectionCoordinator.isCurrent(operation) ||
+                _uiState.value.phase == ConnectionPhase.Error
+            ) {
+                connectGuard.set(false)
+                return false
+            }
+        }
         if (_uiState.value.isConnected && _uiState.value.wireGuard.activeProfileId != null) {
             stopWireGuardAndAwait()
             if (!HardVpnConnectionCoordinator.isCurrent(operation) ||
@@ -378,15 +390,25 @@ class HardVpnViewModel(application: Application) : AndroidViewModel(application)
             // operation invalidation above also stops a late UP result from
             // ever being presented as Connected.
             if (_uiState.value.wireGuard.activeProfileId != null) {
+                // Verified teardown: Disconnected is only reported after the
+                // backend positively confirms DOWN. On UP/UNKNOWN the error
+                // state is kept and ownership is NOT released, so Xray can
+                // never start over a possibly-live WireGuard tunnel.
                 viewModelScope.launch {
-                    withContext(Dispatchers.IO) { runCatching { wireGuardEngine.disconnect() } }
-                    HardVpnConnectionCoordinator.markIdle()
-                    _uiState.value = _uiState.value.copy(
-                        phase = ConnectionPhase.Disconnected,
-                        statusMessage = null,
-                        sessionStartedAt = 0L,
-                        wireGuard = _uiState.value.wireGuard.copy(activeProfileId = null),
-                    )
+                    if (disconnectWireGuardAndVerify()) {
+                        HardVpnConnectionCoordinator.markIdle()
+                        _uiState.value = _uiState.value.copy(
+                            phase = ConnectionPhase.Disconnected,
+                            statusMessage = null,
+                            sessionStartedAt = 0L,
+                            wireGuard = _uiState.value.wireGuard.copy(activeProfileId = null),
+                        )
+                    } else {
+                        _uiState.value = _uiState.value.copy(
+                            phase = ConnectionPhase.Error,
+                            statusMessage = "The WireGuard tunnel could not be confirmed stopped. Try again.",
+                        )
+                    }
                 }
             } else {
                 engine.stop()
@@ -944,14 +966,7 @@ class HardVpnViewModel(application: Application) : AndroidViewModel(application)
         connectGuard.set(false)
         _uiState.value = _uiState.value.copy(phase = ConnectionPhase.Disconnecting)
         viewModelScope.launch {
-            val down = withContext(Dispatchers.IO) {
-                runCatching { wireGuardEngine.disconnect() }
-                // Never report Disconnected while the backend still reports the
-                // tunnel UP; a failed disconnect surfaces as an error and the
-                // profile stays marked active instead of lying about state.
-                !wireGuardEngine.isUp()
-            }
-            if (down) {
+            if (disconnectWireGuardAndVerify()) {
                 HardVpnConnectionCoordinator.markIdle()
                 _uiState.value = _uiState.value.copy(
                     phase = ConnectionPhase.Disconnected,
@@ -960,36 +975,49 @@ class HardVpnViewModel(application: Application) : AndroidViewModel(application)
                     wireGuard = _uiState.value.wireGuard.copy(activeProfileId = null),
                 )
             } else {
+                // Still UP, or state UNKNOWN: keep the profile marked active and
+                // keep ownership; never claim Disconnected without confirmation.
                 _uiState.value = _uiState.value.copy(
                     phase = ConnectionPhase.Error,
-                    statusMessage = "The WireGuard tunnel could not be stopped. Try again.",
+                    statusMessage = "The WireGuard tunnel could not be confirmed stopped. Try again.",
                 )
             }
         }
     }
 
-    /** Stops a running WireGuard tunnel and waits until the backend reports it down. */
-    private suspend fun stopWireGuardAndAwait() {
-        _uiState.value = _uiState.value.copy(phase = ConnectionPhase.Disconnecting)
+    /**
+     * Requests a WireGuard disconnect on IO and polls the backend until it
+     * positively reports DOWN. Returns false on UP or UNKNOWN at the deadline:
+     * a failed state query is never treated as proof the tunnel stopped.
+     */
+    private suspend fun disconnectWireGuardAndVerify(): Boolean {
         withContext(Dispatchers.IO) { runCatching { wireGuardEngine.disconnect() } }
         var waited = 0L
-        while (waited < STOP_CONFIRM_TIMEOUT_MS) {
-            val up = withContext(Dispatchers.IO) { wireGuardEngine.isUp() }
-            if (!up) {
-                _uiState.value = _uiState.value.copy(
-                    phase = ConnectionPhase.Disconnected,
-                    sessionStartedAt = 0L,
-                    wireGuard = _uiState.value.wireGuard.copy(activeProfileId = null),
-                )
-                return
-            }
+        while (true) {
+            val state = withContext(Dispatchers.IO) { wireGuardEngine.state() }
+            if (state == WireGuardEngine.TunnelState.DOWN) return true
+            if (waited >= STOP_CONFIRM_TIMEOUT_MS) return false
             delay(STOP_CONFIRM_POLL_MS)
             waited += STOP_CONFIRM_POLL_MS
         }
-        _uiState.value = _uiState.value.copy(
-            phase = ConnectionPhase.Error,
-            statusMessage = "The previous connection did not stop. Try again.",
-        )
+    }
+
+    /** Stops a running WireGuard tunnel; only a positively confirmed DOWN lets callers proceed. */
+    private suspend fun stopWireGuardAndAwait() {
+        _uiState.value = _uiState.value.copy(phase = ConnectionPhase.Disconnecting)
+        if (disconnectWireGuardAndVerify()) {
+            HardVpnConnectionCoordinator.markIdle()
+            _uiState.value = _uiState.value.copy(
+                phase = ConnectionPhase.Disconnected,
+                sessionStartedAt = 0L,
+                wireGuard = _uiState.value.wireGuard.copy(activeProfileId = null),
+            )
+        } else {
+            _uiState.value = _uiState.value.copy(
+                phase = ConnectionPhase.Error,
+                statusMessage = "The previous connection did not stop. Try again.",
+            )
+        }
     }
 
     fun requestEngineRestart() {
