@@ -148,7 +148,17 @@ pushd "$TMPDIR"
 stage_hev_sources() {
   local dest="jni/hev-socks5-tunnel"
   mkdir -p "$dest"
-  cp -r "$__dir/hev-socks5-tunnel/." "$dest/"
+  # Copy with link dereferencing where supported: on checkouts that contain
+  # real symlinks (e.g. Windows runners with symlink support enabled), a
+  # plain `cp -r` under MSYS tries to recreate the symlinks in the temp tree
+  # and aborts with "cannot create symbolic link". Dereferencing copies the
+  # genuine target contents instead, which the materialization pass below
+  # then re-verifies from the Git index either way.
+  if ! cp -rL "$__dir/hev-socks5-tunnel/." "$dest/" 2>/dev/null; then
+    rm -rf "$dest"
+    mkdir -p "$dest"
+    cp -r "$__dir/hev-socks5-tunnel/." "$dest/"
+  fi
   # 1) Drop every .git pointer file/dir from the staged copy.
   find "$dest" -name .git -exec rm -rf {} + 2>/dev/null || true
   # 2) Materialize Git symlinks with their targets' real contents.

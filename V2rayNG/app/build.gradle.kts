@@ -1,3 +1,8 @@
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.zip.ZipFile
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -206,22 +211,49 @@ tasks.matching { it.name.startsWith("merge") && it.name.endsWith("NativeLibs") }
 // workflow step provides it) and is verified to be a real ZIP/AAR before
 // being installed, so a failed download never leaves a corrupt file behind.
 val libv2rayVersion = "v26.11.9"
+val libv2rayDownloadUrl =
+    "https://github.com/2dust/AndroidLibXrayLite/releases/download/$libv2rayVersion/libv2ray.aar"
+// Destination is always resolved relative to this Gradle project directory
+// (V2rayNG/app), never from any absolute local path.
 val libv2rayAarFile = layout.projectDirectory.file("libs/libv2ray.aar")
+
+/**
+ * A file only counts as a usable libv2ray.aar when it is a real, readable ZIP
+ * archive with the entries an Android library must have. This prevents a
+ * truncated or corrupt leftover from being mistaken for a valid download.
+ */
+fun isValidLibv2rayAar(file: File): Boolean {
+    if (!file.isFile || file.length() < 1_000_000) return false
+    return try {
+        ZipFile(file).use { zip ->
+            zip.getEntry("AndroidManifest.xml") != null && zip.getEntry("classes.jar") != null
+        }
+    } catch (e: Exception) {
+        false
+    }
+}
+
 val downloadLibv2ray by tasks.registering {
     description = "Downloads the pinned official libv2ray.aar ($libv2rayVersion) into app/libs."
     outputs.file(libv2rayAarFile)
-    onlyIf { !libv2rayAarFile.asFile.isFile }
+    // Subsequent builds skip the download entirely when the AAR is valid.
+    outputs.upToDateWhen { isValidLibv2rayAar(libv2rayAarFile.asFile) }
     doLast {
         val target = libv2rayAarFile.asFile
+        if (isValidLibv2rayAar(target)) {
+            logger.lifecycle("libv2ray.aar $libv2rayVersion already present and valid at $target; skipping download.")
+            return@doLast
+        }
         target.parentFile.mkdirs()
         val temp = File(target.parentFile, "libv2ray.aar.download")
         temp.delete()
-        val url = java.net.URL(
-            "https://github.com/2dust/AndroidLibXrayLite/releases/download/" +
-                "$libv2rayVersion/libv2ray.aar"
-        )
+        // NOTE: never write java.net.URL fully-qualified in a Gradle Kotlin
+        // DSL script: `java` resolves to the java plugin extension accessor
+        // there and fails sync with "Unresolved reference: net". Use the
+        // imports at the top of this script instead.
+        val url = URL(libv2rayDownloadUrl)
         try {
-            val connection = url.openConnection() as java.net.HttpURLConnection
+            val connection = url.openConnection() as HttpURLConnection
             connection.instanceFollowRedirects = true
             connection.connectTimeout = 30_000
             connection.readTimeout = 120_000
@@ -229,21 +261,24 @@ val downloadLibv2ray by tasks.registering {
             connection.inputStream.use { input ->
                 temp.outputStream().use { output -> input.copyTo(output) }
             }
-            val bytes = temp.readBytes()
-            require(bytes.size > 1_000_000 && bytes[0] == 'P'.code.toByte() && bytes[1] == 'K'.code.toByte()) {
-                "downloaded file is not a valid AAR (${bytes.size} bytes)"
+            check(isValidLibv2rayAar(temp)) {
+                "downloaded file is not a valid AAR/ZIP (${temp.length()} bytes)"
             }
+            // Install only the fully downloaded, validated file; the
+            // destination is never touched by a partial download.
             if (!temp.renameTo(target)) {
                 temp.copyTo(target, overwrite = true)
                 temp.delete()
             }
-            logger.lifecycle("Downloaded libv2ray.aar $libv2rayVersion (${bytes.size} bytes) to $target")
+            check(isValidLibv2rayAar(target)) { "installed file failed validation" }
+            logger.lifecycle("Downloaded libv2ray.aar $libv2rayVersion (${target.length()} bytes) to $target")
         } catch (e: Exception) {
             temp.delete()
             throw GradleException(
-                "Failed to download libv2ray.aar $libv2rayVersion from the official " +
-                    "AndroidLibXrayLite release. Check your internet connection and retry " +
-                    "the Gradle sync/build.", e
+                "Failed to download libv2ray.aar from $libv2rayDownloadUrl to $target. " +
+                    "Check your internet connection and run the Gradle sync/build again. " +
+                    "No manual download or copying is required once the download succeeds.",
+                e
             )
         }
     }
