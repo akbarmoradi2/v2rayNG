@@ -321,11 +321,15 @@ val buildAwgTunnelAar by tasks.registering(Exec::class) {
     onlyIf { !isValidAwgAar(awgAarFile.asFile) }
     workingDir(awgSubmoduleDir)
     val isWindows = System.getProperty("os.name").lowercase().contains("win")
+    // Capture the submodule build output to a log file inside the command
+    // itself, so a failure can be reported precisely (below) instead of
+    // surfacing as a bare non-zero exit value.
     if (isWindows) {
-        commandLine("cmd", "/c", "gradlew.bat", ":tunnel:assembleRelease")
+        commandLine("cmd", "/c", "gradlew.bat :tunnel:assembleRelease > awg-build-task.log 2>&1")
     } else {
-        commandLine("./gradlew", ":tunnel:assembleRelease")
+        commandLine("sh", "-c", "./gradlew :tunnel:assembleRelease > awg-build-task.log 2>&1")
     }
+    isIgnoreExitValue = true
     doFirst {
         check(awgSubmoduleDir.resolve("tunnel/build.gradle.kts").isFile) {
             "amneziawg-android submodule not found at $awgSubmoduleDir. " +
@@ -361,9 +365,19 @@ val buildAwgTunnelAar by tasks.registering(Exec::class) {
         }
     }
     doLast {
-        check(isValidAwgAar(awgBuiltAar)) {
-            "AmneziaWG tunnel build finished but no valid AAR was produced at $awgBuiltAar."
+        val taskLog = awgSubmoduleDir.resolve("awg-build-task.log")
+        val logTail = if (taskLog.isFile) {
+            taskLog.readLines().takeLast(40).joinToString("\n")
+        } else {
+            "(no build log produced)"
         }
+        if (!isValidAwgAar(awgBuiltAar)) {
+            throw GradleException(
+                "AmneziaWG tunnel build failed; no valid AAR at $awgBuiltAar. " +
+                    "Last lines of the submodule build:\n$logTail"
+            )
+        }
+        logger.lifecycle("AmneziaWG submodule build log tail:\n${logTail.lines().takeLast(5).joinToString("\n")}")
         awgAarFile.asFile.parentFile.mkdirs()
         awgBuiltAar.copyTo(awgAarFile.asFile, overwrite = true)
         logger.lifecycle("Installed AmneziaWG tunnel AAR built from pinned submodule to ${awgAarFile.asFile}")
