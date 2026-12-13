@@ -1,0 +1,81 @@
+name: Windows Verify (fdroidDebug)
+
+# End-to-end verification of the fresh-clone experience on Windows:
+# clean recursive checkout -> build the AmneziaWG tunnel AAR from the pinned
+# submodule -> build the HEV libraries -> :app:assembleFdroidDebug, during
+# which the downloadLibv2ray Gradle task must fetch libv2ray.aar by itself
+# (the checkout deliberately contains no AAR).
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  fdroid-debug-windows:
+    runs-on: windows-latest
+    timeout-minutes: 120
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        submodules: 'recursive'
+
+    - name: Setup Java
+      uses: actions/setup-java@v4
+      with:
+        distribution: 'temurin'
+        java-version: '21'
+
+    - name: Setup Go (AmneziaWG tunnel native build)
+      uses: actions/setup-go@v5
+      with:
+        go-version: '1.25.x'
+
+    - name: Setup Android SDK
+      uses: android-actions/setup-android@v3
+      with:
+        packages: 'platforms;android-37 platforms;android-36 build-tools;37.0.0 ndk;30.0.16248370 ndk;26.1.10909125'
+
+    - name: Build AmneziaWG tunnel AAR (pinned submodule)
+      shell: pwsh
+      run: |
+        cd amneziawg-android
+        .\gradlew.bat :tunnel:assembleRelease
+        cd ..
+        Copy-Item amneziawg-android\tunnel\build\outputs\aar\tunnel-release.aar V2rayNG\app\libs\amneziawg-tunnel.aar
+
+    - name: Build HEV libraries
+      shell: bash
+      run: |
+        export NDK_HOME="$ANDROID_HOME/ndk/30.0.16248370"
+        bash compile-hevtun.sh
+
+    - name: Verify libv2ray.aar is NOT pre-seeded
+      shell: pwsh
+      run: |
+        if (Test-Path V2rayNG\app\libs\libv2ray.aar) { Write-Error "libv2ray.aar unexpectedly present before Gradle ran" }
+
+    - name: Build fdroidDebug (libv2ray.aar must auto-download)
+      shell: pwsh
+      run: |
+        cd V2rayNG
+        .\gradlew.bat :app:assembleFdroidDebug --stacktrace
+
+    - name: Verify results
+      shell: pwsh
+      run: |
+        if (-not (Test-Path V2rayNG\app\libs\libv2ray.aar)) { Write-Error "libv2ray.aar was not downloaded automatically" }
+        Get-Item V2rayNG\app\libs\libv2ray.aar | Select-Object Name, Length
+        Get-ChildItem V2rayNG\app\build\outputs\apk\fdroid\debug\*.apk | Select-Object Name, Length
+
+    - name: Upload fdroidDebug APK
+      uses: actions/upload-artifact@v4
+      if: success()
+      with:
+        name: fdroidDebug-windows
+        path: V2rayNG/app/build/outputs/apk/fdroid/debug/*.apk

@@ -1,3 +1,6 @@
+import java.net.HttpURLConnection
+import java.net.URL
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -216,12 +219,16 @@ val downloadLibv2ray by tasks.registering {
         target.parentFile.mkdirs()
         val temp = File(target.parentFile, "libv2ray.aar.download")
         temp.delete()
-        val url = java.net.URL(
+        // NOTE: never write java.net.URL fully-qualified in a Gradle Kotlin
+        // DSL script: `java` resolves to the java plugin extension accessor
+        // there and fails sync with "Unresolved reference: net". Use the
+        // imports at the top of this script instead.
+        val url = URL(
             "https://github.com/2dust/AndroidLibXrayLite/releases/download/" +
                 "$libv2rayVersion/libv2ray.aar"
         )
         try {
-            val connection = url.openConnection() as java.net.HttpURLConnection
+            val connection = url.openConnection() as HttpURLConnection
             connection.instanceFollowRedirects = true
             connection.connectTimeout = 30_000
             connection.readTimeout = 120_000
