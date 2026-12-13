@@ -1,7 +1,9 @@
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import java.util.Properties
+import java.util.concurrent.TimeUnit
 import java.util.zip.ZipFile
 
 plugins {
@@ -309,6 +311,305 @@ fun resolveNdkDir(): File? {
     return null
 }
 
+/** The pinned side-by-side NDK under any candidate SDK root, when valid. */
+fun resolvePinnedNdk(): File? = sdkDirCandidates().firstNotNullOfOrNull { (_, sdk) ->
+    sdk.resolve("ndk").resolve(pinnedNdkVersion).takeIf { isValidNdkDir(it) }
+}
+
+/** sdkmanager inside a candidate SDK: bin/sdkmanager under any cmdline-tools subdirectory, or the legacy tools/bin. */
+fun findSdkManager(sdk: File): File? {
+    val isWin = System.getProperty("os.name").lowercase().contains("win")
+    val names = if (isWin) listOf("sdkmanager.bat") else listOf("sdkmanager")
+    // "latest" sorts before version numbers in descending order, so the
+    // Studio-managed copy wins when several cmdline-tools are installed.
+    val versionDirs = sdk.resolve("cmdline-tools").listFiles()
+        ?.filter { it.isDirectory }
+        ?.sortedByDescending { it.name }
+        .orEmpty()
+    for (dir in versionDirs) {
+        for (name in names) {
+            val candidate = dir.resolve("bin").resolve(name)
+            if (candidate.isFile) return candidate
+        }
+    }
+    for (name in names) {
+        val legacy = sdk.resolve("tools").resolve("bin").resolve(name)
+        if (legacy.isFile) return legacy
+    }
+    return null
+}
+
+/**
+ * Extract every entry of an open ZipFile into destDir, refusing any entry
+ * that would land outside destDir (zip-slip guard).
+ */
+fun extractZipEntries(zip: ZipFile, destDir: File) {
+    destDir.mkdirs()
+    val base = destDir.canonicalPath
+    for (entry in zip.entries()) {
+        val out = File(destDir, entry.name)
+        val outPath = out.canonicalPath
+        if (outPath != base && !outPath.startsWith(base + File.separator)) {
+            throw GradleException("unexpected archive entry outside the target directory: ${entry.name}")
+        }
+        if (entry.isDirectory) {
+            out.mkdirs()
+            continue
+        }
+        out.parentFile.mkdirs()
+        zip.getInputStream(entry).use { input ->
+            out.outputStream().use { output -> input.copyTo(output) }
+        }
+    }
+}
+
+/**
+ * The pinned Command-line Tools archive identity. Google's repository
+ * manifest (https://dl.google.com/android/repository/repository2-3.xml,
+ * remotePackage path="cmdline-tools", version 22.0, windows archive)
+ * publishes exactly one checksum for this file — a SHA-1 — and no SHA-256
+ * for it exists in any Google-published source (the manifest carries only
+ * `checksum type="sha1"` entries and a `.sha256` sidecar does not exist),
+ * so no SHA-256 is invented here. The pinned digest below is Google's own
+ * manifest value for these exact bytes (size 155655386) — the same
+ * integrity anchor Google's sdkmanager relies on for every package it
+ * installs, including the pinned NDK later in this build.
+ */
+val pinnedCmdlineToolsZip = "commandlinetools-win-15859902_latest.zip"
+val pinnedCmdlineToolsSha1 = "b9862337a13e2809a5159dc3a08d058091bd59f6"
+
+/**
+ * sdkmanager for a candidate SDK, bootstrapping the official Android SDK
+ * Command-line Tools on Windows when the SDK has none: the archive comes
+ * from Google's own repository, its SHA-1 is verified against Google's
+ * published manifest digest before the ZIP is opened, and it must really
+ * contain bin/sdkmanager.bat. Success is never claimed from the download
+ * alone — installPinnedNdk re-verifies the NDK tools on disk afterwards.
+ */
+fun ensureSdkManager(sdk: File): File? {
+    findSdkManager(sdk)?.let { return it }
+    val isWin = System.getProperty("os.name").lowercase().contains("win")
+    if (!isWin) return null
+    val url = "https://dl.google.com/android/repository/$pinnedCmdlineToolsZip"
+    val downloadDir = repoRootDir.resolve(".gradle/hardvpn")
+    val zip = downloadDir.resolve("commandlinetools-win.zip")
+    val extractDir = sdk.resolve(".hardvpn-cmdline-tmp")
+    logger.lifecycle("Android SDK Command-line Tools not found under $sdk; downloading $url")
+    try {
+        downloadDir.mkdirs()
+        zip.delete()
+        extractDir.deleteRecursively()
+        val connection = URL(url).openConnection() as HttpURLConnection
+        connection.instanceFollowRedirects = true
+        connection.connectTimeout = 30_000
+        connection.readTimeout = 120_000
+        connection.setRequestProperty("User-Agent", "v2rayNG-Gradle")
+        connection.inputStream.use { input ->
+            zip.outputStream().use { output -> input.copyTo(output) }
+        }
+        if (zip.length() < 50_000_000) {
+            throw GradleException("downloaded archive is only ${zip.length()} bytes")
+        }
+        // Cryptographic integrity check against Google's own manifest digest,
+        // strictly before the archive is opened or extracted: a mismatch
+        // deletes the file and aborts the bootstrap.
+        val digest = MessageDigest.getInstance("SHA-1")
+        zip.inputStream().use { input ->
+            val buffer = ByteArray(1 shl 16)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        val actualSha1 = digest.digest().joinToString("") { "%02x".format(it) }
+        if (!actualSha1.equals(pinnedCmdlineToolsSha1, ignoreCase = true)) {
+            zip.delete()
+            throw GradleException(
+                "Checksum mismatch for $pinnedCmdlineToolsZip: Google's repository " +
+                    "manifest SHA-1 is $pinnedCmdlineToolsSha1, the download hashed to " +
+                    "$actualSha1 — rejected and the archive was deleted"
+            )
+        }
+        ZipFile(zip).use { z ->
+            if (z.entries().asSequence().none { it.name.endsWith("bin/sdkmanager.bat") }) {
+                throw GradleException("archive does not contain bin/sdkmanager.bat")
+            }
+            extractZipEntries(z, extractDir)
+        }
+        val top = extractDir.listFiles()
+            ?.firstOrNull { it.isDirectory && it.resolve("bin/sdkmanager.bat").isFile }
+            ?: throw GradleException("extracted archive has no cmdline-tools/bin/sdkmanager.bat")
+        val target = sdk.resolve("cmdline-tools/latest")
+        if (target.exists() && !target.deleteRecursively()) {
+            throw GradleException("cannot replace existing $target")
+        }
+        target.parentFile.mkdirs()
+        // extractDir lives inside the SDK, so this rename stays on one volume.
+        if (!top.renameTo(target)) {
+            throw GradleException("cannot move extracted cmdline-tools to $target (SDK directory not writable?)")
+        }
+        extractDir.deleteRecursively()
+    } catch (e: Exception) {
+        zip.delete()
+        extractDir.deleteRecursively()
+        throw GradleException(
+            "Failed to bootstrap the Android SDK Command-line Tools from $url into " +
+                "$sdk: ${e.message}. Install them once via Android Studio > Settings > " +
+                "SDK Tools > 'Android SDK Command-line Tools', then rebuild. No manual " +
+                "native build or copying is needed afterwards.",
+            e
+        )
+    } finally {
+        zip.delete()
+    }
+    return findSdkManager(sdk)
+}
+
+/**
+ * Run sdkmanager to install the pinned NDK into sdk. Output goes to a log
+ * file; stdin is an empty file so an unaccepted license fails fast instead
+ * of hanging — SDK licenses are never accepted on the user's behalf. The
+ * process runs on the same compatible JDK the nested AmneziaWG build uses
+ * (provisioned on demand). Returns the exit code, or null when the process
+ * could not be run or exceeded the timeout.
+ */
+fun runSdkManager(sdkmanager: File, sdk: File, logFile: File): Int? {
+    val isWin = System.getProperty("os.name").lowercase().contains("win")
+    val command = buildList {
+        if (isWin) addAll(listOf("cmd", "/c", sdkmanager.absolutePath))
+        else add(sdkmanager.absolutePath)
+        add("--sdk_root=${sdk.absolutePath}")
+        add("ndk;$pinnedNdkVersion")
+    }
+    logFile.parentFile.mkdirs()
+    logFile.delete()
+    val process = ProcessBuilder(command)
+    process.redirectErrorStream(true)
+    process.redirectOutput(ProcessBuilder.Redirect.to(logFile))
+    val emptyStdin = File(logFile.parentFile, "sdkmanager-stdin.txt")
+    if (!emptyStdin.exists()) emptyStdin.writeText("")
+    process.redirectInput(ProcessBuilder.Redirect.from(emptyStdin))
+    process.environment()["JAVA_HOME"] =
+        findCompatibleJdk()?.absolutePath ?: System.getProperty("java.home")
+    return try {
+        val child = process.start()
+        if (!child.waitFor(45, TimeUnit.MINUTES)) {
+            child.destroyForcibly()
+            null
+        } else {
+            child.exitValue()
+        }
+    } catch (e: Exception) {
+        null
+    }
+}
+
+/** The full NDK failure diagnostic: every SDK source, plus install attempts. */
+fun ndkNotFoundMessage(attempts: List<String>): String {
+    val candidates = sdkDirCandidates()
+    val report = if (candidates.isEmpty()) {
+        "  (no Android SDK directory could be resolved: no usable sdk.dir in " +
+            "local.properties — a fresh git clone contains none until Android " +
+            "Studio writes one — and neither \$ANDROID_HOME nor " +
+            "\$ANDROID_SDK_ROOT names an existing directory)"
+    } else {
+        candidates.joinToString("\n") { (source, sdk) ->
+            val pinnedDir = sdk.resolve("ndk").resolve(pinnedNdkVersion)
+            val others = installedNdkVersions(sdk).filter { it != pinnedNdkVersion }
+            val status = when {
+                pinnedDir.isDirectory ->
+                    "pinned NDK directory exists but lacks the NDK tools " +
+                        "(source.properties / ndk-build) — incomplete installation"
+                else -> "pinned NDK not present"
+            }
+            "  - $source -> $sdk: $status" +
+                (if (others.isNotEmpty()) "; other NDK version(s) present: $others" else "")
+        }
+    }
+    val ndkHomeEnv = System.getenv("NDK_HOME")?.takeIf { it.isNotBlank() }
+    val attemptsText = if (attempts.isEmpty()) {
+        ""
+    } else {
+        "Automatic installation attempts:\n" +
+            attempts.joinToString("\n") { "  - $it" } + "\n"
+    }
+    return (
+        "Android NDK $pinnedNdkVersion not found. Checked every SDK source:\n" +
+            "$report\n" +
+            "  - \$NDK_HOME: " + (ndkHomeEnv ?: "not set") + "\n" +
+            attemptsText +
+            "Install the pinned NDK once via Android Studio > SDK Manager > " +
+            "SDK Tools > NDK (Side by side) $pinnedNdkVersion, or from a " +
+            "terminal: sdkmanager \"ndk;$pinnedNdkVersion\" (accept the SDK " +
+            "licenses when prompted; Gradle cannot accept them for you). If " +
+            "your SDK lives at a path none of the sources above list, open " +
+            "the project in Android Studio once (it writes local.properties) " +
+            "or set ANDROID_HOME to that SDK path. No manual native build or " +
+            "copying is needed once the pinned NDK exists."
+        )
+}
+
+/**
+ * Install the pinned NDK through the SDK's official sdkmanager when it is
+ * missing or incomplete (e.g. a partially extracted
+ * <sdk>/ndk/26.1.10909125 directory whose tools are absent). An incomplete
+ * directory at exactly the pinned path is removed first so sdkmanager
+ * performs a clean install. Success is returned only after isValidNdkDir
+ * passes on the real files; NDK 30.0.16248370 is never substituted. Throws
+ * the full diagnostic when nothing could be installed.
+ */
+fun installPinnedNdk(): File {
+    val attempts = mutableListOf<String>()
+    for ((source, sdk) in sdkDirCandidates()) {
+        val pinnedDir = sdk.resolve("ndk").resolve(pinnedNdkVersion)
+        val sdkmanager = try {
+            ensureSdkManager(sdk)
+        } catch (e: GradleException) {
+            attempts += "$source -> $sdk: ${e.message}"
+            continue
+        } ?: run {
+            attempts += "$source -> $sdk: no sdkmanager found (Android SDK " +
+                "Command-line Tools not installed)"
+            continue
+        }
+        if (pinnedDir.isDirectory && !isValidNdkDir(pinnedDir)) {
+            // Only ever remove the exact pinned path inside a real ndk/
+            // directory, and only while it is provably incomplete.
+            if (pinnedDir.parentFile?.name == "ndk" && pinnedDir.deleteRecursively()) {
+                attempts += "$source -> $sdk: removed incomplete pinned NDK directory before reinstalling"
+            } else {
+                attempts += "$source -> $sdk: incomplete pinned NDK directory " +
+                    "$pinnedDir could not be removed"
+                continue
+            }
+        }
+        attempts += "$source -> $sdk: running ${sdkmanager.name} \"ndk;$pinnedNdkVersion\""
+        val logFile = repoRootDir.resolve(".gradle/hardvpn/sdkmanager.log")
+        val exit = runSdkManager(sdkmanager, sdk, logFile)
+        val tail = if (logFile.isFile) {
+            logFile.readLines().takeLast(20).joinToString("\n")
+        } else {
+            "(no sdkmanager output)"
+        }
+        if (isValidNdkDir(pinnedDir)) {
+            logger.lifecycle(
+                "Installed Android NDK $pinnedNdkVersion via sdkmanager (exit=$exit):\n$tail"
+            )
+            return pinnedDir
+        }
+        val logText = if (logFile.isFile) logFile.readText() else ""
+        attempts += "sdkmanager exited with $exit but the pinned NDK is still " +
+            "not usable. Last output:\n$tail"
+        if (logText.contains("license", ignoreCase = true)) {
+            attempts += "SDK license not accepted — accept it in Android Studio " +
+                "(SDK Manager prompt) or run 'sdkmanager --licenses'; Gradle " +
+                "cannot accept SDK licenses for you."
+        }
+    }
+    throw GradleException(ndkNotFoundMessage(attempts))
+}
+
 /** Packaged ABIs, honoring the same ABI_FILTERS override as the android block. */
 fun packagedAbis(): List<String> =
     providers.gradleProperty("ABI_FILTERS").orNull
@@ -375,7 +676,9 @@ fun isCompatibleJdkHome(jdkHome: File): Boolean {
  * Toolbox installs, and `Android Studio*.app` bundles), the JAVA_HOME
  * environment variable, then common JDK install locations. Each candidate
  * is validated by its `release` file, so a JDK 24/25 installation is
- * never selected (Gradle 8.13 rejects both).
+ * never selected (Gradle 8.13 rejects both). When nothing is found on a
+ * Windows x64 machine, provisionTemurin21Jdk() downloads and SHA-256
+ * verifies a pinned Eclipse Temurin 21 as a last resort.
  */
 fun findCompatibleJdk(): File? {
     val override = providers.gradleProperty("AWG_JAVA_HOME").orNull?.takeIf { it.isNotBlank() }
@@ -433,7 +736,104 @@ fun findCompatibleJdk(): File? {
                     ?.forEach { candidates += it }
             }
     }
-    return candidates.firstOrNull { isCompatibleJdkHome(it) }
+    return candidates.firstOrNull { isCompatibleJdkHome(it) } ?: provisionTemurin21Jdk()
+}
+
+// --- Automatic JDK 21 provisioning for the nested AmneziaWG build ---
+//
+// When discovery finds no JDK 17-23 (fresh Windows clone where Android
+// Studio sits in a path no scan covers, no JAVA_HOME, daemon on JDK 25),
+// a pinned Eclipse Temurin 21 build is downloaded from the official
+// adoptium/temurin21-binaries GitHub release and verified against the
+// SHA-256 published with that release asset before it is unpacked. The
+// JDK lands under the gitignored .gradle/hardvpn/jdks directory of this
+// checkout and is reused by later builds. Only the nested Gradle 8.13
+// process runs on it — the main project's daemon JVM is never changed.
+
+/** Pinned Temurin 21 release: tag, asset name, and the asset's SHA-256. */
+val provisionedJdkZip = "OpenJDK21U-jdk_x64_windows_hotspot_21.0.13.1_2.zip"
+val provisionedJdkSha256 =
+    "bbebea1469996b276683c9299c227b294f85c847039c82633218186a4ad4fbf2"
+val provisionedJdkUrl =
+    "https://github.com/adoptium/temurin21-binaries/releases/download/" +
+        "jdk-21.0.13.1%2B2/$provisionedJdkZip"
+
+/**
+ * A pinned Eclipse Temurin 21 (JDK, Windows x64) home, downloaded and
+ * SHA-256-verified on first use. Returns null on other platforms or
+ * architectures, where discovery (Android Studio JBR, JAVA_HOME, …) or an
+ * explicit AWG_JAVA_HOME remains the answer; download or verification
+ * failures raise a clear error instead of silently continuing.
+ */
+fun provisionTemurin21Jdk(): File? {
+    val os = System.getProperty("os.name").lowercase()
+    if (!os.contains("win")) return null
+    val arch = System.getProperty("os.arch").lowercase()
+    if (arch != "x86_64" && arch != "amd64") return null
+    val base = repoRootDir.resolve(".gradle/hardvpn/jdks")
+    val target = base.resolve("temurin-21.0.13.1-2")
+    if (isCompatibleJdkHome(target)) return target
+    if (target.exists()) target.deleteRecursively()
+    logger.lifecycle(
+        "No JDK 17-23 found; downloading pinned Eclipse Temurin 21 " +
+            "(jdk-21.0.13.1+2) to $target"
+    )
+    val zip = base.resolve("temurin21.zip.part")
+    val extractDir = base.resolve(".extract-tmp")
+    try {
+        base.mkdirs()
+        zip.delete()
+        extractDir.deleteRecursively()
+        val digest = MessageDigest.getInstance("SHA-256")
+        val connection = URL(provisionedJdkUrl).openConnection() as HttpURLConnection
+        connection.instanceFollowRedirects = true
+        connection.connectTimeout = 30_000
+        connection.readTimeout = 120_000
+        connection.setRequestProperty("User-Agent", "v2rayNG-Gradle")
+        connection.inputStream.use { input ->
+            zip.outputStream().use { output ->
+                val buffer = ByteArray(1 shl 16)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    output.write(buffer, 0, read)
+                    digest.update(buffer, 0, read)
+                }
+            }
+        }
+        val actual = digest.digest().joinToString("") { "%02x".format(it) }
+        if (!actual.equals(provisionedJdkSha256, ignoreCase = true)) {
+            throw GradleException(
+                "SHA-256 mismatch for $provisionedJdkZip: expected " +
+                    "$provisionedJdkSha256, got $actual — download rejected"
+            )
+        }
+        ZipFile(zip).use { z -> extractZipEntries(z, extractDir) }
+        val top = extractDir.listFiles()?.firstOrNull { isCompatibleJdkHome(it) }
+            ?: throw GradleException("downloaded archive contains no JDK 17-23 home")
+        if (!top.renameTo(target)) {
+            throw GradleException("cannot move extracted JDK to $target")
+        }
+        extractDir.deleteRecursively()
+    } catch (e: Exception) {
+        zip.delete()
+        extractDir.deleteRecursively()
+        if (e is GradleException) throw e
+        throw GradleException(
+            "Automatic JDK 21 provisioning failed (${e.message}). The nested " +
+                "amneziawg-android build needs a JDK 17-23 and none was found " +
+                "on this machine; check the connection to github.com, or set " +
+                "the AWG_JAVA_HOME Gradle property / environment variable to " +
+                "an existing JDK 17-23 home, then rebuild.",
+            e
+        )
+    } finally {
+        zip.delete()
+    }
+    if (!isCompatibleJdkHome(target)) {
+        throw GradleException("provisioned JDK at $target failed validation after extraction")
+    }
+    return target
 }
 
 // Automatic HEV native-library provisioning.
@@ -464,42 +864,13 @@ val buildHevJniLibs by tasks.registering(Exec::class) {
                 "Clone with submodules: git clone --recurse-submodules, or run " +
                 "git submodule update --init --recursive."
         }
-        val ndk = resolveNdkDir() ?: run {
-            val candidates = sdkDirCandidates()
-            val report = if (candidates.isEmpty()) {
-                "  (no Android SDK directory could be resolved: no usable sdk.dir in " +
-                    "local.properties — a fresh git clone contains none until Android " +
-                    "Studio writes one — and neither \$ANDROID_HOME nor " +
-                    "\$ANDROID_SDK_ROOT names an existing directory)"
-            } else {
-                candidates.joinToString("\n") { (source, sdk) ->
-                    val pinnedDir = sdk.resolve("ndk").resolve(pinnedNdkVersion)
-                    val others = installedNdkVersions(sdk).filter { it != pinnedNdkVersion }
-                    val status = when {
-                        pinnedDir.isDirectory ->
-                            "pinned NDK directory exists but lacks the NDK tools " +
-                                "(source.properties / ndk-build) — incomplete installation"
-                        else -> "pinned NDK not present"
-                    }
-                    "  - $source -> $sdk: $status" +
-                        (if (others.isNotEmpty()) "; other NDK version(s) present: $others" else "")
-                }
-            }
-            val ndkHomeEnv = System.getenv("NDK_HOME")?.takeIf { it.isNotBlank() }
-            throw GradleException(
-                "Android NDK $pinnedNdkVersion not found. Checked every SDK source:\n" +
-                    "$report\n" +
-                    "  - \$NDK_HOME: " + (ndkHomeEnv ?: "not set") + "\n" +
-                    "Install the pinned NDK once via Android Studio > SDK Manager > " +
-                    "SDK Tools > NDK (Side by side) $pinnedNdkVersion, or from a " +
-                    "terminal: sdkmanager \"ndk;$pinnedNdkVersion\" (accept the SDK " +
-                    "licenses when prompted; Gradle cannot accept them for you). If " +
-                    "your SDK lives at a path none of the sources above list, open " +
-                    "the project in Android Studio once (it writes local.properties) " +
-                    "or set ANDROID_HOME to that SDK path. No manual native build or " +
-                    "copying is needed once the pinned NDK exists."
-            )
-        }
+        // HEV needs any ndk-build-capable NDK (compile-hevtun.sh runs plain
+        // ndk-build with APP_PLATFORM=android-24 for the four ABIs):
+        // resolveNdkDir() prefers the pinned 26.1.10909125, and when nothing
+        // valid exists the pinned NDK is installed through the SDK's own
+        // sdkmanager and verified file-by-file before use — NDK 30 is never
+        // substituted for it.
+        val ndk = resolveNdkDir() ?: installPinnedNdk()
         environment("NDK_HOME", ndk.absolutePath.replace('\\', '/'))
         if (isWindows) {
             val bash = findGitBash() ?: throw GradleException(
@@ -694,6 +1065,12 @@ val buildAwgTunnelAar by tasks.registering(Exec::class) {
                 "Clone with submodules: git clone --recurse-submodules, or run " +
                 "git submodule update --init --recursive."
         }
+        // The nested AGP pins ndkVersion = 26.1.10909125, so the exact pinned
+        // NDK must exist under a candidate SDK root — a legacy ndk-bundle or
+        // $NDK_HOME substitute cannot satisfy it. Install it through the
+        // SDK's own sdkmanager when it is missing or incomplete (validated
+        // on disk before the nested build starts).
+        if (resolvePinnedNdk() == null) installPinnedNdk()
         // The pinned submodule ships ONLY the Unix `gradlew` script — there is
         // no gradlew.bat in the upstream repository (verified in its git
         // index), so invoking `gradlew.bat` through cmd fails on Windows with
