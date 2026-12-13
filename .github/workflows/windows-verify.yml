@@ -80,7 +80,7 @@ jobs:
         if ($LASTEXITCODE -ne 0) {
           # Surface the interesting failure lines as check annotations (log
           # files are not always downloadable from every environment).
-          $interesting = Select-String -Path gradle-build.log -Pattern 'FAILURE|What went wrong|Execution failed|error:|e: file|Unresolved|Cannot |Caused by|GradleException|check:' |
+          $interesting = Select-String -Path gradle-build.log -Pattern 'FAILURE|What went wrong|Execution failed|error|Error|CMake|ninja|\.go:|e: file|Unresolved|Cannot |Caused by|GradleException|check:' |
             Select-Object -First 40 | ForEach-Object { $_.Line }
           $interesting | ForEach-Object { Write-Host "::error::$($_.Substring(0, [Math]::Min(250, $_.Length)))" }
           exit $LASTEXITCODE
