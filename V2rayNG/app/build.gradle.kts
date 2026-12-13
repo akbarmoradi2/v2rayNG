@@ -236,21 +236,28 @@ fun installedNdkVersions(sdk: File?): List<String> =
         .orEmpty()
 
 /**
- * NDK directory for native builds, in priority order: a valid $NDK_HOME,
- * then the pinned side-by-side NDK (<sdk>/ndk/26.1.10909125), then the
- * legacy <sdk>/ndk-bundle layout. Any other side-by-side version is
+ * NDK directory for native builds, in priority order: the pinned
+ * side-by-side NDK (<sdk>/ndk/26.1.10909125) whenever it is installed —
+ * so native builds receive exactly the pinned toolchain even if
+ * $NDK_HOME happens to point at a different NDK — then a valid
+ * $NDK_HOME (an explicit user setting), then the legacy
+ * <sdk>/ndk-bundle layout. Any other side-by-side version is
  * deliberately NOT selected silently — the pinned version is what the
  * AmneziaWG submodule itself builds with, and picking a different one
  * would trade a clear error for an untested toolchain.
  */
 fun resolveNdkDir(): File? {
+    val sdk = resolveSdkDir()
+    if (sdk != null) {
+        val pinned = sdk.resolve("ndk/$pinnedNdkVersion")
+        if (isValidNdkDir(pinned)) return pinned
+    }
     val env = System.getenv("NDK_HOME")
     if (!env.isNullOrBlank() && isValidNdkDir(File(env))) return File(env)
-    val sdk = resolveSdkDir() ?: return null
-    val pinned = sdk.resolve("ndk/$pinnedNdkVersion")
-    if (isValidNdkDir(pinned)) return pinned
-    val legacy = sdk.resolve("ndk-bundle")
-    if (isValidNdkDir(legacy)) return legacy
+    if (sdk != null) {
+        val legacy = sdk.resolve("ndk-bundle")
+        if (isValidNdkDir(legacy)) return legacy
+    }
     return null
 }
 
@@ -538,11 +545,23 @@ val buildAwgTunnelAar by tasks.registering(Exec::class) {
                 "./gradlew :tunnel:assembleRelease > awg-build-task.log 2>&1",
             )
         }
-        // The submodule build needs the same SDK as this project: hand it the
-        // SDK location when the environment does not already provide one.
-        // (Its own settings pin SDK platform 36 / NDK 26.1.10909125, which AGP
-        // resolves from this SDK.) No Go check belongs here: the submodule's
-        // libwg-go Makefile downloads its pinned Go toolchain itself.
+        // Environment for the nested Gradle process. Exec inherits this
+        // process's environment, but two values are pinned explicitly:
+        // - JAVA_HOME: the Gradle daemon's own JVM (java.home). The Unix
+        //   gradlew script dies with "JAVA_HOME is not set and no 'java'
+        //   command could be found" when neither JAVA_HOME nor a PATH java
+        //   reaches the Git Bash/sh child — the normal case when Android
+        //   Studio (which uses its bundled JBR) launched Gradle. The
+        //   script itself converts this Windows path via cygpath on MSYS.
+        // - ANDROID_HOME: the SDK resolved here, when the environment does
+        //   not already provide one, so the submodule build uses the same
+        //   SDK as this project (its settings pin SDK platform 36 / NDK
+        //   26.1.10909125, which AGP resolves from this SDK). No Go check
+        //   belongs here: the submodule's libwg-go Makefile downloads its
+        //   pinned Go toolchain itself.
+        System.getProperty("java.home")?.takeIf { it.isNotBlank() }?.let {
+            environment("JAVA_HOME", it)
+        }
         if (System.getenv("ANDROID_HOME") == null && System.getenv("ANDROID_SDK_ROOT") == null) {
             val sdkDir = resolveSdkDir()
             if (sdkDir != null) {
