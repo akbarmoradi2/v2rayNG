@@ -3,10 +3,11 @@ name: Windows Verify (fdroidDebug)
 # End-to-end verification of the fresh-clone experience on Windows:
 # clean recursive checkout -> :app:assembleFdroidDebug, during which the
 # downloadLibv2ray Gradle task must fetch libv2ray.aar by itself (the
-# checkout deliberately contains no AAR). The AmneziaWG tunnel AAR is built
-# in an Ubuntu job (the environment upstream AmneziaWG builds in) and passed
-# over as an artifact; the HEV libraries and the app itself are built on
-# Windows.
+# checkout deliberately contains no AAR). Both AARs are provisioned by
+# Gradle itself during the build: libv2ray.aar is downloaded by the
+# downloadLibv2ray task, and amneziawg-tunnel.aar is built from the pinned
+# submodule by the buildAwgTunnelAar task. The HEV libraries and the app
+# itself are built on Windows.
 
 on:
   workflow_dispatch:
@@ -17,44 +18,7 @@ permissions:
   contents: read
 
 jobs:
-  awg-aar:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
-      with:
-        submodules: 'recursive'
-
-    - name: Setup Java
-      uses: actions/setup-java@v4
-      with:
-        distribution: 'temurin'
-        java-version: '21'
-
-    - name: Setup Go (AmneziaWG tunnel native build)
-      uses: actions/setup-go@v5
-      with:
-        go-version: '1.25.x'
-
-    - name: Setup Android SDK
-      uses: android-actions/setup-android@v3
-      with:
-        packages: 'platforms;android-36 build-tools;37.0.0 platform-tools ndk;26.1.10909125'
-
-    - name: Build AmneziaWG tunnel AAR (pinned submodule)
-      run: |
-        cd amneziawg-android
-        ./gradlew :tunnel:assembleRelease --stacktrace
-
-    - name: Upload AmneziaWG tunnel AAR
-      uses: actions/upload-artifact@v4
-      with:
-        name: amneziawg-tunnel-aar
-        path: amneziawg-android/tunnel/build/outputs/aar/tunnel-release.aar
-
   fdroid-debug-windows:
-    needs: awg-aar
     runs-on: windows-latest
     timeout-minutes: 120
 
@@ -70,11 +34,17 @@ jobs:
         distribution: 'temurin'
         java-version: '21'
 
+    - name: Setup Go (AmneziaWG tunnel auto-build prerequisite)
+      uses: actions/setup-go@v5
+      with:
+        go-version: '1.25.x'
+
     - name: Setup Android SDK
       uses: android-actions/setup-android@v3
       with:
-        # Same package naming as the repository's existing build.yml.
-        packages: 'platforms;android-37.0 build-tools;37.0.0 platform-tools ndk;30.0.16248370'
+        # Same package naming as the repository's existing build.yml, plus
+        # platform 36 / NDK 26.1 for the AmneziaWG tunnel auto-build.
+        packages: 'platforms;android-37.0 platforms;android-36 build-tools;37.0.0 platform-tools ndk;30.0.16248370 ndk;26.1.10909125'
 
     - name: Verify Gradle sync and automatic libv2ray.aar download
       shell: pwsh
@@ -86,16 +56,6 @@ jobs:
         Get-Item app\libs\libv2ray.aar | Select-Object Name, Length
         # Second invocation must skip the download (valid AAR already present).
         .\gradlew.bat :app:downloadLibv2ray --stacktrace
-
-    - name: Fetch AmneziaWG tunnel AAR
-      uses: actions/download-artifact@v4
-      with:
-        name: amneziawg-tunnel-aar
-        path: V2rayNG/app/libs
-
-    - name: Rename AmneziaWG tunnel AAR
-      shell: pwsh
-      run: Move-Item V2rayNG\app\libs\tunnel-release.aar V2rayNG\app\libs\amneziawg-tunnel.aar -Force
 
     - name: Build HEV libraries
       shell: bash
@@ -112,11 +72,36 @@ jobs:
           exit $code
         fi
 
+    - name: Diagnose AmneziaWG submodule build (Windows)
+      shell: pwsh
+      continue-on-error: true
+      run: |
+        cd amneziawg-android
+        .\gradlew.bat :tunnel:assembleRelease --stacktrace 2>&1 | Tee-Object -FilePath ..\awg-build.log
+        if ($LASTEXITCODE -ne 0) {
+          $interesting = Select-String -Path ..\awg-build.log -Pattern 'FAILURE|What went wrong|Execution failed|error|Error|CMake|ninja|\.go:|e: file|Unresolved|Cannot |Caused by|Exception' |
+            Select-Object -First 40 | ForEach-Object { $_.Line }
+          $interesting | ForEach-Object { Write-Host "::error::$($_.Substring(0, [Math]::Min(250, $_.Length)))" }
+        }
+
     - name: Build fdroidDebug
       shell: pwsh
       run: |
         cd V2rayNG
-        .\gradlew.bat :app:assembleFdroidDebug --stacktrace
+        .\gradlew.bat :app:assembleFdroidDebug --stacktrace 2>&1 | Tee-Object -FilePath gradle-build.log
+        if ($LASTEXITCODE -ne 0) {
+          # Surface the interesting failure lines as check annotations (log
+          # files are not always downloadable from every environment).
+          $interesting = Select-String -Path gradle-build.log -Pattern 'FAILURE|What went wrong|Execution failed|error|Error|CMake|ninja|\.go:|e: file|Unresolved|Cannot |Caused by|GradleException|check:' |
+            Select-Object -First 20 | ForEach-Object { $_.Line }
+          $interesting | ForEach-Object { Write-Host "::error::$($_.Substring(0, [Math]::Min(250, $_.Length)))" }
+          # The AmneziaWG task captures its submodule build log; emit its tail too.
+          $awgLog = "..\amneziawg-android\awg-build-task.log"
+          if (Test-Path $awgLog) {
+            Get-Content $awgLog -Tail 25 | ForEach-Object { Write-Host "::error::AWGLOG $($_.Substring(0, [Math]::Min(240, $_.Length)))" }
+          }
+          exit $LASTEXITCODE
+        }
 
     - name: Verify results
       shell: pwsh

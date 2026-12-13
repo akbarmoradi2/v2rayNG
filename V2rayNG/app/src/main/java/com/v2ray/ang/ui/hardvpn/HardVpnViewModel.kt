@@ -929,7 +929,9 @@ class HardVpnViewModel(application: Application) : AndroidViewModel(application)
             wireGuard = _uiState.value.wireGuard.copy(activeProfileId = profileId),
         )
         viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) {
+            // Explicit result type: connect() returns WireGuardEngine.TunnelState,
+            // so inference never depends on the AmneziaWG AAR's enum types.
+            val result: Result<WireGuardEngine.TunnelState> = withContext(Dispatchers.IO) {
                 runCatching {
                     val text = repository.wireGuardConfigText(profileId)
                         ?: throw IllegalStateException("profile missing")
@@ -943,7 +945,7 @@ class HardVpnViewModel(application: Application) : AndroidViewModel(application)
                 return@launch
             }
             connectGuard.set(false)
-            if (result.isSuccess && result.getOrNull()?.name == "UP") {
+            if (result.isSuccess && result.getOrNull() == WireGuardEngine.TunnelState.UP) {
                 HardVpnConnectionCoordinator.markActive(ConnectionOwner.WireGuard)
                 _uiState.value = _uiState.value.copy(
                     phase = ConnectionPhase.Connected,

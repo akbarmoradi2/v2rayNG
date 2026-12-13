@@ -29,18 +29,12 @@ class WireGuardEngine(context: Context) {
     private val appContext = context.applicationContext
     private val backend: Backend by lazy { GoBackend(appContext) }
 
-    @Volatile
-    private var stateListener: ((Tunnel.State) -> Unit)? = null
-
     private val tunnel = object : Tunnel {
         override fun getName(): String = TUNNEL_NAME
         override fun onStateChange(newState: Tunnel.State) {
-            stateListener?.invoke(newState)
+            // State is always queried explicitly through state(); the backend
+            // callback is intentionally not forwarded anywhere.
         }
-    }
-
-    fun setStateListener(listener: ((Tunnel.State) -> Unit)?) {
-        stateListener = listener
     }
 
     /**
@@ -50,17 +44,17 @@ class WireGuardEngine(context: Context) {
     fun parse(configText: String): Config =
         Config.parse(ByteArrayInputStream(configText.toByteArray(Charsets.UTF_8)))
 
-    /** Brings the tunnel up with [configText]; returns the backend-reported resulting state. */
-    fun connect(configText: String): Tunnel.State {
+    /** Brings the tunnel up with [configText]; returns the resulting state as [TunnelState]. */
+    fun connect(configText: String): TunnelState {
         val config = parse(configText)
-        val state = backend.setState(tunnel, Tunnel.State.UP, config)
+        val state = resolveState { backend.setState(tunnel, Tunnel.State.UP, config) }
         LogUtil.i(AppConfig.TAG, "AmneziaWG tunnel state after connect: $state")
         return state
     }
 
-    /** Brings the tunnel down; returns the backend-reported resulting state. */
-    fun disconnect(): Tunnel.State {
-        val state = backend.setState(tunnel, Tunnel.State.DOWN, null)
+    /** Brings the tunnel down; returns the resulting state as [TunnelState]. */
+    fun disconnect(): TunnelState {
+        val state = resolveState { backend.setState(tunnel, Tunnel.State.DOWN, null) }
         LogUtil.i(AppConfig.TAG, "AmneziaWG tunnel state after disconnect: $state")
         return state
     }
