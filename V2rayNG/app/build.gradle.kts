@@ -168,6 +168,118 @@ android {
 
 }
 
+// --- Shared provisioning helpers (dependency tasks below) ---
+
+/** Repository root: the :app project directory is <repo>/V2rayNG/app. */
+val repoRootDir: File = layout.projectDirectory.asFile.parentFile.parentFile
+
+/** Android SDK directory from the environment or local.properties, when known. */
+fun resolveSdkDir(): File? {
+    val env = System.getenv("ANDROID_HOME") ?: System.getenv("ANDROID_SDK_ROOT")
+    if (!env.isNullOrBlank()) return File(env)
+    val localProps = layout.projectDirectory.file("local.properties").asFile
+    if (!localProps.isFile) return null
+    val raw = localProps.readLines()
+        .firstOrNull { it.trim().startsWith("sdk.dir=") }
+        ?.substringAfter("sdk.dir=")?.trim()
+        ?.replace("\\:", ":")?.replace("\\\\", "\\")
+        ?: return null
+    return if (raw.isBlank()) null else File(raw)
+}
+
+/**
+ * NDK directory for native builds: $NDK_HOME when set, else the pinned NDK
+ * inside the SDK, else the newest NDK installed under <sdk>/ndk.
+ */
+fun resolveNdkDir(): File? {
+    val env = System.getenv("NDK_HOME")
+    if (!env.isNullOrBlank() && File(env).isDirectory) return File(env)
+    val sdk = resolveSdkDir() ?: return null
+    val pinned = sdk.resolve("ndk/26.1.10909125")
+    if (pinned.isDirectory) return pinned
+    return sdk.resolve("ndk").listFiles()
+        ?.filter { it.isDirectory }?.maxByOrNull { it.name }
+}
+
+/** Packaged ABIs, honoring the same ABI_FILTERS override as the android block. */
+fun packagedAbis(): List<String> =
+    providers.gradleProperty("ABI_FILTERS").orNull
+        ?.split(';')?.filter { it.isNotBlank() }
+        ?: listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+
+/** Git Bash executable on Windows (needed to run compile-hevtun.sh), when findable. */
+fun findGitBash(): File? {
+    System.getenv("PATH").orEmpty().split(File.pathSeparator)
+        .map { File(it, "bash.exe") }.firstOrNull { it.isFile }
+        ?.let { return it }
+    return listOf(
+        "C:/Program Files/Git/bin/bash.exe",
+        "C:/Program Files/Git/usr/bin/bash.exe",
+        "C:/Program Files (x86)/Git/bin/bash.exe",
+    ).map { File(it) }.firstOrNull { it.isFile }
+}
+
+// Automatic HEV native-library provisioning.
+//
+// compile-hevtun.sh (repository root) builds libhev-socks5-tunnel.so and
+// libhevsockstun.so from the pinned hev-socks5-tunnel submodule with
+// ndk-build and stages them into V2rayNG/app/libs/<abi>/ itself. This task
+// runs that script automatically when any staged library is missing, so a
+// fresh clone no longer needs a manual script run; existing staged
+// libraries are reused untouched. It uses the same script and staging as
+// before — no part of the HEV implementation changes.
+val hevLibsDir = layout.projectDirectory.dir("libs")
+fun hevLibsPresent(): Boolean = packagedAbis().all { abi ->
+    hevLibsDir.file("$abi/libhev-socks5-tunnel.so").asFile.isFile &&
+        hevLibsDir.file("$abi/libhevsockstun.so").asFile.isFile
+}
+
+val buildHevJniLibs by tasks.registering(Exec::class) {
+    description = "Builds and stages the HEV native libraries via compile-hevtun.sh when missing."
+    onlyIf { !hevLibsPresent() }
+    workingDir(repoRootDir)
+    val isWindows = System.getProperty("os.name").lowercase().contains("win")
+    isIgnoreExitValue = true
+    doFirst {
+        val hevDir = repoRootDir.resolve("hev-socks5-tunnel")
+        check(hevDir.listFiles()?.isNotEmpty() == true) {
+            "hev-socks5-tunnel submodule not found or empty at $hevDir. " +
+                "Clone with submodules: git clone --recurse-submodules, or run " +
+                "git submodule update --init --recursive."
+        }
+        val ndk = resolveNdkDir() ?: throw GradleException(
+            "Android NDK not found. Building the HEV native libraries requires an " +
+                "Android SDK with an NDK installed (NDK 26.1.10909125 recommended; " +
+                "install it via Android Studio > SDK Manager > SDK Tools > NDK (Side " +
+                "by side)), or NDK_HOME pointing at an NDK. No manual native build " +
+                "or copying is needed once the NDK exists."
+        )
+        environment("NDK_HOME", ndk.absolutePath.replace('\\', '/'))
+        if (isWindows) {
+            val bash = findGitBash() ?: throw GradleException(
+                "Git Bash (bash.exe) not found. Building the HEV native libraries on " +
+                    "Windows runs compile-hevtun.sh through Git Bash; install Git for " +
+                    "Windows (https://git-scm.com/download/win) or add bash.exe to PATH. " +
+                    "No manual native build or copying is needed afterwards."
+            )
+            commandLine(bash.absolutePath, "compile-hevtun.sh")
+        } else {
+            commandLine("bash", "compile-hevtun.sh")
+        }
+    }
+    doLast {
+        if (!hevLibsPresent()) {
+            throw GradleException(
+                "HEV native build did not stage libhev-socks5-tunnel.so / " +
+                    "libhevsockstun.so for ABI(s) ${packagedAbis()} under " +
+                    "${hevLibsDir.asFile}. See the compile-hevtun.sh output above for " +
+                    "the underlying ndk-build error."
+            )
+        }
+        logger.lifecycle("HEV native libraries staged under ${hevLibsDir.asFile}")
+    }
+}
+
 // Packaging guard: TProxyService loads "hev-socks5-tunnel" via JNI at runtime.
 // If libhev-socks5-tunnel.so is missing from app/libs/<abi>/, the APK still builds
 // but crashes on Connect with UnsatisfiedLinkError (observed on a real device).
@@ -175,21 +287,21 @@ android {
 // Unit tests and other non-packaging tasks are not affected.
 val verifyHevJniLibs by tasks.registering {
     description = "Verifies libhev-socks5-tunnel.so exists for every packaged ABI."
+    // Generation always runs (and self-skips when up to date) before verification.
+    dependsOn(buildHevJniLibs)
     doLast {
-        val abiFilters = providers.gradleProperty("ABI_FILTERS").orNull
-            ?.split(';')
-            ?.filter { it.isNotBlank() }
-            ?: listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
         val libsDir = layout.projectDirectory.dir("libs")
-        val missing = abiFilters.filter { abi ->
+        val missing = packagedAbis().filter { abi ->
             !libsDir.file("$abi/libhev-socks5-tunnel.so").asFile.isFile
         }
         if (missing.isNotEmpty()) {
             throw GradleException(
                 "Missing libhev-socks5-tunnel.so for ABI(s) $missing under " +
-                    "app/libs/<abi>/. Build it first with `bash compile-hevtun.sh` " +
-                    "(requires the hev-socks5-tunnel submodule and NDK_HOME), " +
-                    "which stages the library into app/libs automatically."
+                    "app/libs/<abi>/. The buildHevJniLibs Gradle task builds and " +
+                    "stages them automatically via compile-hevtun.sh (requires the " +
+                    "hev-socks5-tunnel submodule, an installed Android NDK, and on " +
+                    "Windows Git Bash); see its error output above for the missing " +
+                    "prerequisite. No manual copying is required."
             )
         }
     }
@@ -293,9 +405,14 @@ tasks.named("preBuild") { dependsOn(downloadLibv2ray) }
 // fails with unresolved org.amnezia.awg.* references in WireGuardEngine and
 // cascading type-inference errors in its callers. This task builds the AAR
 // with the submodule's own Gradle wrapper the first time it is needed and
-// skips itself while a valid AAR is present. Prerequisites (checked with a
-// clear error): Go 1.25 on PATH, Android SDK platform 36 and NDK
-// 26.1.10909125 installed in the SDK Gradle uses.
+// skips itself while a valid AAR is present. No Go installation is required:
+// the submodule's own build (tunnel/tools/libwg-go/Makefile) downloads its
+// pinned Go toolchain (GO_VERSION there) into the Gradle cache and builds
+// amneziawg-go with it. Real prerequisites: the submodule checkout, Android
+// SDK platform 36 and NDK 26.1.10909125 (the versions the submodule itself
+// pins in its settings.gradle.kts; AGP can auto-download them when SDK
+// licenses are accepted), and internet access for that one-time Go
+// toolchain download.
 val awgAarFile = layout.projectDirectory.file("libs/amneziawg-tunnel.aar")
 // The submodule lives at the repository root; the :app project directory is
 // <repo>/V2rayNG/app, so two levels up.
@@ -336,31 +453,15 @@ val buildAwgTunnelAar by tasks.registering(Exec::class) {
                 "Clone with submodules: git clone --recurse-submodules, or run " +
                 "git submodule update --init --recursive."
         }
-        val goOnPath = System.getenv("PATH").orEmpty()
-            .split(File.pathSeparator)
-            .any { dir -> File(dir, if (isWindows) "go.exe" else "go").isFile }
-        check(goOnPath) {
-            "Go toolchain not found on PATH. Building the AmneziaWG tunnel AAR " +
-                "requires Go 1.25 (https://go.dev/dl/) plus Android SDK platform 36 " +
-                "and NDK 26.1.10909125 in your Android SDK. Install them and re-run " +
-                "the Gradle sync/build; no manual AAR copying is needed afterwards."
-        }
         // The submodule build needs the same SDK as this project: hand it the
         // SDK location when the environment does not already provide one.
+        // (Its own settings pin SDK platform 36 / NDK 26.1.10909125, which AGP
+        // resolves from this SDK.) No Go check belongs here: the submodule's
+        // libwg-go Makefile downloads its pinned Go toolchain itself.
         if (System.getenv("ANDROID_HOME") == null && System.getenv("ANDROID_SDK_ROOT") == null) {
-            val localProps = layout.projectDirectory.file("local.properties").asFile
-            val sdkDir = if (localProps.isFile) {
-                localProps.readLines()
-                    .firstOrNull { it.trim().startsWith("sdk.dir=") }
-                    ?.substringAfter("sdk.dir=")
-                    ?.trim()
-                    ?.replace("\\:", ":")
-                    ?.replace("\\\\", "\\")
-            } else {
-                null
-            }
-            if (!sdkDir.isNullOrBlank()) {
-                environment("ANDROID_HOME", sdkDir)
+            val sdkDir = resolveSdkDir()
+            if (sdkDir != null) {
+                environment("ANDROID_HOME", sdkDir.absolutePath)
             }
         }
     }
@@ -391,13 +492,17 @@ tasks.named("preBuild") { dependsOn(buildAwgTunnelAar) }
 // fail packaging with the exact remediation instead.
 val verifyAwgTunnelAar by tasks.registering {
     description = "Verifies the AmneziaWG tunnel AAR exists in app/libs."
+    // Generation always runs (and self-skips when valid) before verification,
+    // so verifying can never fail merely because generation had not run yet.
+    dependsOn(buildAwgTunnelAar)
     doLast {
         if (!layout.projectDirectory.file("libs/amneziawg-tunnel.aar").asFile.isFile) {
             throw GradleException(
                 "Missing libs/amneziawg-tunnel.aar. It is normally built automatically " +
                     "by the buildAwgTunnelAar Gradle task from the pinned amneziawg-android " +
-                    "submodule (requires Go 1.25, Android SDK platform 36 and NDK " +
-                    "26.1.10909125). See the prerequisites in docs/HARDVPN_BUILD.md."
+                    "submodule (requires the submodule checkout, Android SDK platform 36 " +
+                    "and NDK 26.1.10909125; its Go toolchain is downloaded automatically " +
+                    "by the submodule build). See docs/HARDVPN_BUILD.md."
             )
         }
     }

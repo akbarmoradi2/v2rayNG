@@ -496,20 +496,24 @@ HardVPN layer, in exactly three places: `HardVpnConnectionCoordinator`
 **Must already be installed on the machine (not provisioned):**
 
 - JDK and Android SDK with **platform 36** and **NDK `26.1.10909125`** in
-  the SDK Gradle uses (the tunnel build fails with an explicit message
-  otherwise; `docs/HARDVPN_BUILD.md` records JDK 21 for the manual
-  submodule build).
-- **Go 1.25** on `PATH` (checked by `buildAwgTunnelAar` with an actionable
-  error; amneziawg-go is compiled from source, there is no prebuilt
-  alternative in this project).
+  the SDK Gradle uses (AGP can auto-download SDK components when licenses
+  are accepted; `docs/HARDVPN_BUILD.md` records JDK 21 for the manual
+  submodule build). On Windows, Git for Windows (Git Bash) is additionally
+  required so Gradle can run `compile-hevtun.sh` for the HEV libraries;
+  the `buildHevJniLibs` task locates it and supplies `NDK_HOME` itself.
 - The git submodules themselves: a clone made **with**
   `--recurse-submodules` (or a subsequent
   `git submodule update --init --recursive`).
 
+**Not required: a Go installation.** The AmneziaWG submodule's own
+`libwg-go` Makefile downloads its pinned Go toolchain (see `GO_VERSION`
+there) into the Gradle cache and builds amneziawg-go with it; Gradle must
+not gate the tunnel build on a system Go.
+
 **Therefore a fresh clone is not completely self-contained:** Gradle
-removes every manual AAR step, but the JDK/SDK/NDK/Go toolchain and the
-submodule checkout are environmental prerequisites. Any document or claim
-stating otherwise is inaccurate.
+removes every manual AAR/native-library step, but the JDK, Android
+SDK/NDK, Git Bash (Windows) and the submodule checkout are environmental
+prerequisites. Any document or claim stating otherwise is inaccurate.
 
 ### 6.3 Native components
 
