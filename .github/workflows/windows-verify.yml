@@ -72,6 +72,18 @@ jobs:
           exit $code
         fi
 
+    - name: Diagnose AmneziaWG submodule build (Windows)
+      shell: pwsh
+      continue-on-error: true
+      run: |
+        cd amneziawg-android
+        .\gradlew.bat :tunnel:assembleRelease --stacktrace 2>&1 | Tee-Object -FilePath ..\awg-build.log
+        if ($LASTEXITCODE -ne 0) {
+          $interesting = Select-String -Path ..\awg-build.log -Pattern 'FAILURE|What went wrong|Execution failed|error|Error|CMake|ninja|\.go:|e: file|Unresolved|Cannot |Caused by|Exception' |
+            Select-Object -First 40 | ForEach-Object { $_.Line }
+          $interesting | ForEach-Object { Write-Host "::error::$($_.Substring(0, [Math]::Min(250, $_.Length)))" }
+        }
+
     - name: Build fdroidDebug
       shell: pwsh
       run: |
