@@ -39,7 +39,8 @@ jobs:
     - name: Setup Android SDK
       uses: android-actions/setup-android@v3
       with:
-        packages: 'platforms;android-37 platforms;android-36 build-tools;37.0.0 ndk;30.0.16248370 ndk;26.1.10909125'
+        # Same package naming as the repository's existing build.yml.
+        packages: 'platforms;android-37.0 platforms;android-36 build-tools;37.0.0 platform-tools ndk;30.0.16248370 ndk;26.1.10909125'
 
     - name: Build AmneziaWG tunnel AAR (pinned submodule)
       shell: pwsh
