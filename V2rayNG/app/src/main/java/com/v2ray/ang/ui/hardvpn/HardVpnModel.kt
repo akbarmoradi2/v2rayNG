@@ -9,7 +9,7 @@ import java.util.Locale
 enum class HardVpnDestination(val title: String) {
     Home("Home"),
     ExploreVpn("ExploreVPN"),
-    DnsGaming("DNS Gaming"),
+    WireGuard("WireGuard"),
     ImportConfig("Import Config"),
 }
 
@@ -94,40 +94,27 @@ data class ManualImportResult(
     val success: Boolean,
 )
 
-/** DNS Gaming state. [activeProfileId] is only set after the settings write succeeded. */
-data class DnsUiState(
-    val profiles: List<DnsProfile> = emptyList(),
-    val activeProfileId: String? = null,
-    val remoteDns: String = "",
-    val vpnDns: String = "",
-    val runningTunnelNeedsReconnect: Boolean = false,
-    val lastError: String? = null,
-) {
-    val activeProfile: DnsProfile? get() = profiles.firstOrNull { it.id == activeProfileId }
-}
-
 /**
- * A saved DNS profile. Only plain resolver addresses are accepted, because that is what
- * the existing settings/engine path validates and consumes.
+ * WireGuard section state. Profiles are user-imported AmneziaWG/WireGuard
+ * configurations; the raw configuration text never reaches this UI state —
+ * only the display name and structural metadata do. Connection status is the
+ * shared [ConnectionPhase] driven by the real AmneziaWG backend, and
+ * [activeProfileId] names the profile the running (or connecting) tunnel
+ * belongs to.
  */
-data class DnsProfile(
+data class WireGuardUiState(
+    val profiles: List<WgProfileUi> = emptyList(),
+    val activeProfileId: String? = null,
+    val importing: Boolean = false,
+)
+
+/** Safe WireGuard profile projection: a name and metadata, never keys, endpoints or config text. */
+data class WgProfileUi(
     val id: String,
     val name: String,
-    val primary: String,
-    val secondary: String = "",
-) {
-    val servers: List<String>
-        get() = listOf(primary, secondary).filter { it.isNotBlank() }
-
-    val summary: String get() = servers.joinToString(", ")
-}
-
-/** Preset identifiers shown on the DNS Gaming screen. */
-enum class DnsPreset(val title: String, val subtitle: String) {
-    Electro("Electro DNS", "Preset address is not verified in this build"),
-    Cloudflare("Cloudflare DNS", "1.1.1.1 / 1.0.0.1"),
-    Custom("Custom DNS", "Your own resolvers"),
-}
+    val peerCount: Int,
+    val isAmnezia: Boolean,
+)
 
 /** ISO-3166-1 alpha-2 codes we can safely recognise inside a server remark. */
 private val KNOWN_COUNTRY_CODES: Set<String> = setOf(

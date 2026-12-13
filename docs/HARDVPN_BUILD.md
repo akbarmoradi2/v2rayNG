@@ -77,3 +77,37 @@ build has actually run and the APK inspected for
 `lib/arm64-v8a/libhev-socks5-tunnel.so`, treat connectivity as **not
 device-verified**; final confirmation is a real connection on the Redmi
 Note 12.
+
+## AmneziaWG (WireGuard section) engine
+
+The WireGuard tab runs the genuine AmneziaWG engine, not a reimplementation:
+
+- Source: the official `amnezia-vpn/amneziawg-android` repository, included as
+  the `amneziawg-android` git submodule pinned at tag `v3.1.20260814`
+  (commit `5c16489e2cd9ed3a0a7a27c7445bba5238132f86`), with its nested
+  submodules (incl. `tunnel/tools/libwg-go`, i.e. amneziawg-go). Fetch with
+  `git submodule update --init --recursive`.
+- Build the tunnel library once (requires Go 1.25, JDK 21, Android SDK
+  platform 36 and NDK `26.1.10909125` — the versions the upstream project
+  itself pins):
+
+  ```bash
+  cd amneziawg-android
+  ./gradlew :tunnel:assembleRelease
+  cp tunnel/build/outputs/aar/tunnel-release.aar ../V2rayNG/app/libs/amneziawg-tunnel.aar
+  ```
+
+  The AAR is consumed through the existing `implementation(fileTree(dir=libs))`
+  mechanism, exactly like `libv2ray.aar`; Gradle's `verifyAwgTunnelAar` task
+  fails packaging with the remediation above when it is missing. In CI
+  (`.github/workflows/build.yml`) this AAR build runs automatically before the
+  APK build. Never substitute a downloaded or hand-written tunnel binary.
+- App-side integration is `ui/hardvpn/data/WireGuardEngine.kt` (thin wrapper
+  over `org.amnezia.awg.backend.GoBackend` / `Config.parse`) plus the
+  WireGuard section UI. Imported `.conf` files are validated by the genuine
+  AmneziaWG parser and stored verbatim in app-private storage; only the
+  profile name and structural metadata reach the UI.
+- Ownership: Android allows one VPN tunnel at a time. Connecting WireGuard
+  first fully stops a running Xray (Home/Explore/Manual) connection through
+  the existing coordinator, and vice versa. WARP auto-generation is deferred
+  until manual connection is verified on a device.

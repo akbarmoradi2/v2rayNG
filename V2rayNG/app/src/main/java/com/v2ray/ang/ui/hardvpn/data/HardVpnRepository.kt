@@ -8,7 +8,7 @@ import com.v2ray.ang.handler.AngConfigManager
 import com.v2ray.ang.handler.MmkvManager
 import com.v2ray.ang.handler.SubscriptionUpdater
 import com.v2ray.ang.ui.hardvpn.ConfigDomain
-import com.v2ray.ang.ui.hardvpn.DnsProfile
+import com.v2ray.ang.ui.hardvpn.WgProfileUi
 import com.v2ray.ang.ui.hardvpn.DomainSnapshot
 import com.v2ray.ang.ui.hardvpn.ManualImportResult
 import com.v2ray.ang.ui.hardvpn.RefreshReport
@@ -48,18 +48,7 @@ class HardVpnRepository(private val app: AngApplication) {
         private const val SELECTED_MANUAL = "hardvpn_selected_manual"
         private const val AUTO_SELECT_HOME = "hardvpn_auto_select_home"
         private const val ACTIVE_DOMAIN = "hardvpn_active_domain"
-        private const val DNS_PROFILES = "hardvpn_dns_profiles"
-        private const val DNS_ACTIVE = "hardvpn_dns_active_profile"
-
-        /** Verified preset: Cloudflare primary/secondary resolvers used by DNS Gaming. */
-        const val CLOUDFLARE_PRIMARY = "1.1.1.1"
-        const val CLOUDFLARE_SECONDARY = "1.0.0.1"
-
-        /**
-         * Electro DNS: no verified resolver address exists in this repository and none is
-         * invented here. The preset stays unavailable until a real address is supplied.
-         */
-        const val ELECTRO_PRIMARY: String? = null
+        private const val WG_PROFILES = "hardvpn_wg_profiles"
     }
 
     private fun sourcesKey(domain: ConfigDomain) = "${PREFIX}sources_${domain.storageTag}"
@@ -478,83 +467,59 @@ class HardVpnRepository(private val app: AngApplication) {
         MmkvManager.encodeSettings(AppConfig.PREF_LOCAL_DNS_ENABLED, enabled)
 
     // ------------------------------------------------------------------
-    // DNS Gaming
+    // WireGuard (AmneziaWG) profiles
     // ------------------------------------------------------------------
 
-    fun dnsProfiles(): List<DnsProfile> {
-        val json = MmkvManager.decodeSettingsString(DNS_PROFILES) ?: return emptyList()
+    /**
+     * Saved WireGuard profiles. Metadata (name + structural summary only) lives in MMKV;
+     * the raw configuration text — which contains private keys — is stored verbatim in
+     * app-private files and never returned to the UI layer.
+     */
+    fun wireGuardProfiles(): List<WgProfileUi> {
+        val json = MmkvManager.decodeSettingsString(WG_PROFILES) ?: return emptyList()
         return runCatching {
-            JsonUtil.fromJsonSafe(json, Array<DnsProfile>::class.java)?.toList().orEmpty()
+            JsonUtil.fromJsonSafe(json, Array<WgProfileUi>::class.java)?.toList().orEmpty()
         }.getOrDefault(emptyList())
     }
 
-    private fun storeDnsProfiles(profiles: List<DnsProfile>) {
-        MmkvManager.encodeSettings(
-            DNS_PROFILES,
-            JsonUtil.toJson(profiles.toTypedArray())
+    private fun storeWireGuardProfiles(profiles: List<WgProfileUi>) {
+        MmkvManager.encodeSettings(WG_PROFILES, JsonUtil.toJson(profiles.toTypedArray()))
+    }
+
+    private fun wireGuardDir(): java.io.File =
+        java.io.File(app.filesDir, "wireguard").apply { mkdirs() }
+
+    private fun wireGuardFile(id: String) = java.io.File(wireGuardDir(), "$id.conf")
+
+    /** Saves an already engine-validated configuration and returns its profile projection. */
+    fun saveWireGuardProfile(name: String, configText: String, summary: WireGuardConfigSupport.Summary): WgProfileUi? {
+        val id = UUID.randomUUID().toString()
+        val profile = WgProfileUi(
+            id = id,
+            name = name.trim().take(48).ifBlank { "AmneziaWG profile" },
+            peerCount = summary.peerCount,
+            isAmnezia = summary.isAmnezia,
         )
-    }
-
-    fun saveDnsProfile(profile: DnsProfile): Boolean {
-        if (!isValidDnsAddress(profile.primary)) return false
-        if (profile.secondary.isNotBlank() && !isValidDnsAddress(profile.secondary)) return false
-        val current = dnsProfiles().toMutableList()
-        val index = current.indexOfFirst { it.id == profile.id }
-        if (index >= 0) current[index] = profile else current.add(0, profile)
-        storeDnsProfiles(current)
-        return true
-    }
-
-    fun removeDnsProfile(profileId: String) {
-        storeDnsProfiles(dnsProfiles().filterNot { it.id == profileId })
-        if (activeDnsProfileId() == profileId) {
-            MmkvManager.encodeSettings(DNS_ACTIVE, "")
+        return try {
+            wireGuardFile(id).writeText(configText, Charsets.UTF_8)
+            storeWireGuardProfiles(listOf(profile) + wireGuardProfiles())
+            profile
+        } catch (e: Exception) {
+            wireGuardFile(id).delete()
+            null
         }
     }
 
-    fun activeDnsProfileId(): String? =
-        MmkvManager.decodeSettingsString(DNS_ACTIVE)?.takeIf { it.isNotBlank() }
-
-    /**
-     * Applies a resolver pair through the existing DNS settings and records the active profile
-     * only after both settings writes succeeded.
-     */
-    fun applyDns(profileId: String?, primary: String, secondary: String): Boolean {
-        if (!isValidDnsAddress(primary)) return false
-        if (secondary.isNotBlank() && !isValidDnsAddress(secondary)) return false
-        val joined = listOf(primary, secondary).filter { it.isNotBlank() }.joinToString(",")
-
-        val remoteOk = MmkvManager.encodeSettings(AppConfig.PREF_REMOTE_DNS, joined)
-        val vpnOk = MmkvManager.encodeSettings(AppConfig.PREF_VPN_DNS, joined)
-        return if (remoteOk && vpnOk) {
-            MmkvManager.encodeSettings(DNS_ACTIVE, profileId.orEmpty())
-            true
-        } else {
-            false
-        }
+    /** Raw configuration text for [id], or null when the profile file is gone. Engine use only. */
+    fun wireGuardConfigText(id: String): String? = try {
+        wireGuardFile(id).takeIf { it.isFile }?.readText(Charsets.UTF_8)
+    } catch (e: Exception) {
+        null
     }
 
-    /** Clears resolvers previously applied from DNS Gaming and forgets the active profile. */
-    fun clearDns(): Boolean {
-        val remoteOk = MmkvManager.encodeSettings(AppConfig.PREF_REMOTE_DNS, "")
-        val vpnOk = MmkvManager.encodeSettings(AppConfig.PREF_VPN_DNS, "")
-        if (remoteOk && vpnOk) {
-            MmkvManager.encodeSettings(DNS_ACTIVE, "")
-        }
-        return remoteOk && vpnOk
-    }
-
-    fun currentRemoteDns(): String =
-        MmkvManager.decodeSettingsString(AppConfig.PREF_REMOTE_DNS).orEmpty()
-
-    fun currentVpnDns(): String =
-        MmkvManager.decodeSettingsString(AppConfig.PREF_VPN_DNS).orEmpty()
-
-    /** A plain IPv4/IPv6 resolver address is required; the engine settings accept nothing else. */
-    fun isValidDnsAddress(value: String): Boolean {
-        val trimmed = value.trim()
-        if (trimmed.isEmpty()) return false
-        return Utils.isPureIpAddress(trimmed)
+    fun removeWireGuardProfile(id: String) {
+        storeWireGuardProfiles(wireGuardProfiles().filterNot { it.id == id })
+        wireGuardFile(id).delete()
     }
 
     // ------------------------------------------------------------------

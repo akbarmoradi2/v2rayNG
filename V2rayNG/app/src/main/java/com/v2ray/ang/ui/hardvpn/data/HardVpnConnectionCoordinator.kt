@@ -5,7 +5,7 @@ import com.v2ray.ang.ui.hardvpn.ConnectionPhase
 import java.util.concurrent.atomic.AtomicLong
 
 /** The section that currently owns the single HardVPN-managed connection. */
-enum class ConnectionOwner { None, Home, Explore, Manual, Dns }
+enum class ConnectionOwner { None, Home, Explore, Manual, WireGuard }
 
 fun ConfigDomain.toOwner(): ConnectionOwner = when (this) {
     ConfigDomain.Home -> ConnectionOwner.Home

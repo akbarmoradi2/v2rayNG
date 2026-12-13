@@ -694,10 +694,10 @@ fun HardVpnBottomNavigation(
                     modifier = Modifier.weight(1f),
                 )
                 NavigationItem(
-                    title = "DNS Gaming",
+                    title = "WireGuard",
                     icon = AppIcon.Bolt,
-                    selected = selected == HardVpnDestination.DnsGaming,
-                    onClick = { onSelect(HardVpnDestination.DnsGaming) },
+                    selected = selected == HardVpnDestination.WireGuard,
+                    onClick = { onSelect(HardVpnDestination.WireGuard) },
                     modifier = Modifier.weight(1f),
                 )
                 NavigationItem(
