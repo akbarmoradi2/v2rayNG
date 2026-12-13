@@ -1,10 +1,12 @@
 name: Windows Verify (fdroidDebug)
 
 # End-to-end verification of the fresh-clone experience on Windows:
-# clean recursive checkout -> build the AmneziaWG tunnel AAR from the pinned
-# submodule -> build the HEV libraries -> :app:assembleFdroidDebug, during
-# which the downloadLibv2ray Gradle task must fetch libv2ray.aar by itself
-# (the checkout deliberately contains no AAR).
+# clean recursive checkout -> :app:assembleFdroidDebug, during which the
+# downloadLibv2ray Gradle task must fetch libv2ray.aar by itself (the
+# checkout deliberately contains no AAR). The AmneziaWG tunnel AAR is built
+# in an Ubuntu job (the environment upstream AmneziaWG builds in) and passed
+# over as an artifact; the HEV libraries and the app itself are built on
+# Windows.
 
 on:
   workflow_dispatch:
@@ -15,10 +17,9 @@ permissions:
   contents: read
 
 jobs:
-  fdroid-debug-windows:
-    runs-on: windows-latest
-    timeout-minutes: 120
-
+  awg-aar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
     - name: Checkout code
       uses: actions/checkout@v4
@@ -39,12 +40,46 @@ jobs:
     - name: Setup Android SDK
       uses: android-actions/setup-android@v3
       with:
+        packages: 'platforms;android-36 build-tools;37.0.0 platform-tools ndk;26.1.10909125'
+
+    - name: Build AmneziaWG tunnel AAR (pinned submodule)
+      run: |
+        cd amneziawg-android
+        ./gradlew :tunnel:assembleRelease --stacktrace
+
+    - name: Upload AmneziaWG tunnel AAR
+      uses: actions/upload-artifact@v4
+      with:
+        name: amneziawg-tunnel-aar
+        path: amneziawg-android/tunnel/build/outputs/aar/tunnel-release.aar
+
+  fdroid-debug-windows:
+    needs: awg-aar
+    runs-on: windows-latest
+    timeout-minutes: 120
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        submodules: 'recursive'
+
+    - name: Setup Java
+      uses: actions/setup-java@v4
+      with:
+        distribution: 'temurin'
+        java-version: '21'
+
+    - name: Setup Android SDK
+      uses: android-actions/setup-android@v3
+      with:
         # Same package naming as the repository's existing build.yml.
-        packages: 'platforms;android-37.0 platforms;android-36 build-tools;37.0.0 platform-tools ndk;30.0.16248370 ndk;26.1.10909125'
+        packages: 'platforms;android-37.0 build-tools;37.0.0 platform-tools ndk;30.0.16248370'
 
     - name: Verify Gradle sync and automatic libv2ray.aar download
       shell: pwsh
       run: |
+        if (Test-Path V2rayNG\app\libs\libv2ray.aar) { Write-Error "libv2ray.aar unexpectedly present before Gradle ran" }
         cd V2rayNG
         .\gradlew.bat :app:downloadLibv2ray --stacktrace
         if (-not (Test-Path app\libs\libv2ray.aar)) { Write-Error "libv2ray.aar was not downloaded automatically" }
@@ -52,13 +87,15 @@ jobs:
         # Second invocation must skip the download (valid AAR already present).
         .\gradlew.bat :app:downloadLibv2ray --stacktrace
 
-    - name: Build AmneziaWG tunnel AAR (pinned submodule)
-      shell: bash
-      run: |
-        cd amneziawg-android
-        ./gradlew :tunnel:assembleRelease --stacktrace
-        cd ..
-        cp amneziawg-android/tunnel/build/outputs/aar/tunnel-release.aar V2rayNG/app/libs/amneziawg-tunnel.aar
+    - name: Fetch AmneziaWG tunnel AAR
+      uses: actions/download-artifact@v4
+      with:
+        name: amneziawg-tunnel-aar
+        path: V2rayNG/app/libs
+
+    - name: Rename AmneziaWG tunnel AAR
+      shell: pwsh
+      run: Move-Item V2rayNG\app\libs\tunnel-release.aar V2rayNG\app\libs\amneziawg-tunnel.aar -Force
 
     - name: Build HEV libraries
       shell: bash
@@ -66,12 +103,7 @@ jobs:
         export NDK_HOME="$ANDROID_HOME/ndk/30.0.16248370"
         bash compile-hevtun.sh
 
-    - name: Verify libv2ray.aar is NOT pre-seeded
-      shell: pwsh
-      run: |
-        if (Test-Path V2rayNG\app\libs\libv2ray.aar) { Write-Error "libv2ray.aar unexpectedly present before Gradle ran" }
-
-    - name: Build fdroidDebug (libv2ray.aar must auto-download)
+    - name: Build fdroidDebug
       shell: pwsh
       run: |
         cd V2rayNG
@@ -80,7 +112,6 @@ jobs:
     - name: Verify results
       shell: pwsh
       run: |
-        if (-not (Test-Path V2rayNG\app\libs\libv2ray.aar)) { Write-Error "libv2ray.aar was not downloaded automatically" }
         Get-Item V2rayNG\app\libs\libv2ray.aar | Select-Object Name, Length
         Get-ChildItem V2rayNG\app\build\outputs\apk\fdroid\debug\*.apk | Select-Object Name, Length
 
