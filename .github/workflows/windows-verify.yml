@@ -3,10 +3,11 @@ name: Windows Verify (fdroidDebug)
 # End-to-end verification of the fresh-clone experience on Windows:
 # clean recursive checkout -> :app:assembleFdroidDebug, during which the
 # downloadLibv2ray Gradle task must fetch libv2ray.aar by itself (the
-# checkout deliberately contains no AAR). The AmneziaWG tunnel AAR is built
-# in an Ubuntu job (the environment upstream AmneziaWG builds in) and passed
-# over as an artifact; the HEV libraries and the app itself are built on
-# Windows.
+# checkout deliberately contains no AAR). Both AARs are provisioned by
+# Gradle itself during the build: libv2ray.aar is downloaded by the
+# downloadLibv2ray task, and amneziawg-tunnel.aar is built from the pinned
+# submodule by the buildAwgTunnelAar task. The HEV libraries and the app
+# itself are built on Windows.
 
 on:
   workflow_dispatch:
@@ -17,44 +18,7 @@ permissions:
   contents: read
 
 jobs:
-  awg-aar:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
-      with:
-        submodules: 'recursive'
-
-    - name: Setup Java
-      uses: actions/setup-java@v4
-      with:
-        distribution: 'temurin'
-        java-version: '21'
-
-    - name: Setup Go (AmneziaWG tunnel native build)
-      uses: actions/setup-go@v5
-      with:
-        go-version: '1.25.x'
-
-    - name: Setup Android SDK
-      uses: android-actions/setup-android@v3
-      with:
-        packages: 'platforms;android-36 build-tools;37.0.0 platform-tools ndk;26.1.10909125'
-
-    - name: Build AmneziaWG tunnel AAR (pinned submodule)
-      run: |
-        cd amneziawg-android
-        ./gradlew :tunnel:assembleRelease --stacktrace
-
-    - name: Upload AmneziaWG tunnel AAR
-      uses: actions/upload-artifact@v4
-      with:
-        name: amneziawg-tunnel-aar
-        path: amneziawg-android/tunnel/build/outputs/aar/tunnel-release.aar
-
   fdroid-debug-windows:
-    needs: awg-aar
     runs-on: windows-latest
     timeout-minutes: 120
 
@@ -70,11 +34,17 @@ jobs:
         distribution: 'temurin'
         java-version: '21'
 
+    - name: Setup Go (AmneziaWG tunnel auto-build prerequisite)
+      uses: actions/setup-go@v5
+      with:
+        go-version: '1.25.x'
+
     - name: Setup Android SDK
       uses: android-actions/setup-android@v3
       with:
-        # Same package naming as the repository's existing build.yml.
-        packages: 'platforms;android-37.0 build-tools;37.0.0 platform-tools ndk;30.0.16248370'
+        # Same package naming as the repository's existing build.yml, plus
+        # platform 36 / NDK 26.1 for the AmneziaWG tunnel auto-build.
+        packages: 'platforms;android-37.0 platforms;android-36 build-tools;37.0.0 platform-tools ndk;30.0.16248370 ndk;26.1.10909125'
 
     - name: Verify Gradle sync and automatic libv2ray.aar download
       shell: pwsh
@@ -86,16 +56,6 @@ jobs:
         Get-Item app\libs\libv2ray.aar | Select-Object Name, Length
         # Second invocation must skip the download (valid AAR already present).
         .\gradlew.bat :app:downloadLibv2ray --stacktrace
-
-    - name: Fetch AmneziaWG tunnel AAR
-      uses: actions/download-artifact@v4
-      with:
-        name: amneziawg-tunnel-aar
-        path: V2rayNG/app/libs
-
-    - name: Rename AmneziaWG tunnel AAR
-      shell: pwsh
-      run: Move-Item V2rayNG\app\libs\tunnel-release.aar V2rayNG\app\libs\amneziawg-tunnel.aar -Force
 
     - name: Build HEV libraries
       shell: bash

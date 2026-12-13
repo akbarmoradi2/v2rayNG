@@ -285,6 +285,90 @@ val downloadLibv2ray by tasks.registering {
 }
 tasks.named("preBuild") { dependsOn(downloadLibv2ray) }
 
+// Automatic AmneziaWG tunnel AAR provisioning.
+//
+// The WireGuard section compiles against libs/amneziawg-tunnel.aar, which is
+// built from the pinned amneziawg-android submodule (there is no official
+// downloadable AAR, and none may be substituted). Without it, compilation
+// fails with unresolved org.amnezia.awg.* references in WireGuardEngine and
+// cascading type-inference errors in its callers. This task builds the AAR
+// with the submodule's own Gradle wrapper the first time it is needed and
+// skips itself while a valid AAR is present. Prerequisites (checked with a
+// clear error): Go 1.25 on PATH, Android SDK platform 36 and NDK
+// 26.1.10909125 installed in the SDK Gradle uses.
+val awgAarFile = layout.projectDirectory.file("libs/amneziawg-tunnel.aar")
+val awgSubmoduleDir = layout.projectDirectory.asFile.parentFile.resolve("amneziawg-android")
+val awgBuiltAar = awgSubmoduleDir.resolve("tunnel/build/outputs/aar/tunnel-release.aar")
+
+fun isValidAwgAar(file: File): Boolean {
+    if (!file.isFile || file.length() < 100_000) return false
+    return try {
+        ZipFile(file).use { zip ->
+            zip.getEntry("classes.jar") != null &&
+                zip.entries().asSequence().any { it.name.startsWith("jni/") && it.name.endsWith(".so") }
+        }
+    } catch (e: Exception) {
+        false
+    }
+}
+
+val buildAwgTunnelAar by tasks.registering(Exec::class) {
+    description = "Builds libs/amneziawg-tunnel.aar from the pinned amneziawg-android submodule."
+    outputs.file(awgAarFile)
+    outputs.upToDateWhen { isValidAwgAar(awgAarFile.asFile) }
+    onlyIf { !isValidAwgAar(awgAarFile.asFile) }
+    workingDir(awgSubmoduleDir)
+    val isWindows = System.getProperty("os.name").lowercase().contains("win")
+    if (isWindows) {
+        commandLine("cmd", "/c", "gradlew.bat", ":tunnel:assembleRelease")
+    } else {
+        commandLine("./gradlew", ":tunnel:assembleRelease")
+    }
+    doFirst {
+        check(awgSubmoduleDir.resolve("tunnel/build.gradle.kts").isFile) {
+            "amneziawg-android submodule not found at $awgSubmoduleDir. " +
+                "Clone with submodules: git clone --recurse-submodules, or run " +
+                "git submodule update --init --recursive."
+        }
+        val goOnPath = System.getenv("PATH").orEmpty()
+            .split(File.pathSeparator)
+            .any { dir -> File(dir, if (isWindows) "go.exe" else "go").isFile }
+        check(goOnPath) {
+            "Go toolchain not found on PATH. Building the AmneziaWG tunnel AAR " +
+                "requires Go 1.25 (https://go.dev/dl/) plus Android SDK platform 36 " +
+                "and NDK 26.1.10909125 in your Android SDK. Install them and re-run " +
+                "the Gradle sync/build; no manual AAR copying is needed afterwards."
+        }
+        // The submodule build needs the same SDK as this project: hand it the
+        // SDK location when the environment does not already provide one.
+        if (System.getenv("ANDROID_HOME") == null && System.getenv("ANDROID_SDK_ROOT") == null) {
+            val localProps = layout.projectDirectory.file("local.properties").asFile
+            val sdkDir = if (localProps.isFile) {
+                localProps.readLines()
+                    .firstOrNull { it.trim().startsWith("sdk.dir=") }
+                    ?.substringAfter("sdk.dir=")
+                    ?.trim()
+                    ?.replace("\\:", ":")
+                    ?.replace("\\\\", "\\")
+            } else {
+                null
+            }
+            if (!sdkDir.isNullOrBlank()) {
+                environment("ANDROID_HOME", sdkDir)
+            }
+        }
+    }
+    doLast {
+        check(isValidAwgAar(awgBuiltAar)) {
+            "AmneziaWG tunnel build finished but no valid AAR was produced at $awgBuiltAar."
+        }
+        awgAarFile.asFile.parentFile.mkdirs()
+        awgBuiltAar.copyTo(awgAarFile.asFile, overwrite = true)
+        logger.lifecycle("Installed AmneziaWG tunnel AAR built from pinned submodule to ${awgAarFile.asFile}")
+    }
+}
+tasks.named("preBuild") { dependsOn(buildAwgTunnelAar) }
+
 // Same packaging-guard idea for the AmneziaWG tunnel: the WireGuard section's
 // engine classes live in libs/amneziawg-tunnel.aar (built from the pinned
 // amneziawg-android submodule). Without it the compile errors are obscure;
@@ -294,11 +378,10 @@ val verifyAwgTunnelAar by tasks.registering {
     doLast {
         if (!layout.projectDirectory.file("libs/amneziawg-tunnel.aar").asFile.isFile) {
             throw GradleException(
-                "Missing libs/amneziawg-tunnel.aar. Build it from the pinned " +
-                    "amneziawg-android submodule (Go + NDK required): " +
-                    "cd amneziawg-android && ./gradlew :tunnel:assembleRelease, then copy " +
-                    "tunnel/build/outputs/aar/tunnel-release.aar to " +
-                    "V2rayNG/app/libs/amneziawg-tunnel.aar. See docs/HARDVPN_BUILD.md."
+                "Missing libs/amneziawg-tunnel.aar. It is normally built automatically " +
+                    "by the buildAwgTunnelAar Gradle task from the pinned amneziawg-android " +
+                    "submodule (requires Go 1.25, Android SDK platform 36 and NDK " +
+                    "26.1.10909125). See the prerequisites in docs/HARDVPN_BUILD.md."
             )
         }
     }

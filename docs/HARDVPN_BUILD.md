@@ -86,8 +86,13 @@ No manual native-library copying is needed:
 - HEV libraries: `bash compile-hevtun.sh` (see above) stages them
   automatically; Gradle fails packaging with an actionable message if they
   are missing.
-- AmneziaWG tunnel AAR: one Gradle command from the pinned submodule (see
-  the AmneziaWG section above); `verifyAwgTunnelAar` guards packaging.
+- AmneziaWG tunnel AAR: built automatically by the `buildAwgTunnelAar`
+  Gradle task from the pinned submodule on first sync/build (prerequisites:
+  Go 1.25 on PATH, Android SDK platform 36 and NDK 26.1.10909125; the task
+  fails with those exact instructions when they are missing).
+  `verifyAwgTunnelAar` additionally guards packaging. Building it manually
+  as described in the AmneziaWG section below is still possible but no
+  longer required.
 
 So: clone (with submodules), open `V2rayNG/` in Android Studio, sync, build.
 

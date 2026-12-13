@@ -50,17 +50,17 @@ class WireGuardEngine(context: Context) {
     fun parse(configText: String): Config =
         Config.parse(ByteArrayInputStream(configText.toByteArray(Charsets.UTF_8)))
 
-    /** Brings the tunnel up with [configText]; returns the backend-reported resulting state. */
-    fun connect(configText: String): Tunnel.State {
+    /** Brings the tunnel up with [configText]; returns the resulting state as [TunnelState]. */
+    fun connect(configText: String): TunnelState {
         val config = parse(configText)
-        val state = backend.setState(tunnel, Tunnel.State.UP, config)
+        val state = resolveState { backend.setState(tunnel, Tunnel.State.UP, config) }
         LogUtil.i(AppConfig.TAG, "AmneziaWG tunnel state after connect: $state")
         return state
     }
 
-    /** Brings the tunnel down; returns the backend-reported resulting state. */
-    fun disconnect(): Tunnel.State {
-        val state = backend.setState(tunnel, Tunnel.State.DOWN, null)
+    /** Brings the tunnel down; returns the resulting state as [TunnelState]. */
+    fun disconnect(): TunnelState {
+        val state = resolveState { backend.setState(tunnel, Tunnel.State.DOWN, null) }
         LogUtil.i(AppConfig.TAG, "AmneziaWG tunnel state after disconnect: $state")
         return state
     }
