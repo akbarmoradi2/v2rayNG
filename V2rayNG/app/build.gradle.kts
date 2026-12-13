@@ -290,9 +290,8 @@ val verifyHevJniLibs by tasks.registering {
     // Generation always runs (and self-skips when up to date) before verification.
     dependsOn(buildHevJniLibs)
     doLast {
-        val abiFilters = packagedAbis()
         val libsDir = layout.projectDirectory.dir("libs")
-        val missing = abiFilters.filter { abi ->
+        val missing = packagedAbis().filter { abi ->
             !libsDir.file("$abi/libhev-socks5-tunnel.so").asFile.isFile
         }
         if (missing.isNotEmpty()) {
