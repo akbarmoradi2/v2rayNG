@@ -101,7 +101,16 @@ jobs:
       shell: bash
       run: |
         export NDK_HOME="$ANDROID_HOME/ndk/30.0.16248370"
-        bash compile-hevtun.sh
+        set +e
+        bash compile-hevtun.sh > hev-build.log 2>&1
+        code=$?
+        tail -n 30 hev-build.log
+        if [ $code -ne 0 ]; then
+          # Surface the failure tail as check annotations (log files are not
+          # always downloadable); each line becomes one annotation.
+          while IFS= read -r line; do echo "::error::${line:0:250}"; done < <(tail -n 35 hev-build.log)
+          exit $code
+        fi
 
     - name: Build fdroidDebug
       shell: pwsh
