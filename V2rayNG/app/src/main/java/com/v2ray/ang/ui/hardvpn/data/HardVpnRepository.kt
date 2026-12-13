@@ -472,8 +472,9 @@ class HardVpnRepository(private val app: AngApplication) {
 
     /**
      * Saved WireGuard profiles. Metadata (name + structural summary only) lives in MMKV;
-     * the raw configuration text — which contains private keys — is stored verbatim in
-     * app-private files and never returned to the UI layer.
+     * the raw configuration text — which contains private keys — is stored only as
+     * Keystore-backed ciphertext (see [WireGuardConfigStore]) and never returned to
+     * the UI layer.
      */
     fun wireGuardProfiles(): List<WgProfileUi> {
         val json = MmkvManager.decodeSettingsString(WG_PROFILES) ?: return emptyList()

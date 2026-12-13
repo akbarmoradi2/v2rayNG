@@ -29,18 +29,12 @@ class WireGuardEngine(context: Context) {
     private val appContext = context.applicationContext
     private val backend: Backend by lazy { GoBackend(appContext) }
 
-    @Volatile
-    private var stateListener: ((Tunnel.State) -> Unit)? = null
-
     private val tunnel = object : Tunnel {
         override fun getName(): String = TUNNEL_NAME
         override fun onStateChange(newState: Tunnel.State) {
-            stateListener?.invoke(newState)
+            // State is always queried explicitly through state(); the backend
+            // callback is intentionally not forwarded anywhere.
         }
-    }
-
-    fun setStateListener(listener: ((Tunnel.State) -> Unit)?) {
-        stateListener = listener
     }
 
     /**
