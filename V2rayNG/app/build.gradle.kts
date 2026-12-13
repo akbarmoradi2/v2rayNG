@@ -192,6 +192,64 @@ val verifyHevJniLibs by tasks.registering {
 tasks.matching { it.name.startsWith("merge") && it.name.endsWith("NativeLibs") }
     .configureEach { dependsOn(verifyHevJniLibs) }
 
+// Automatic libv2ray.aar provisioning.
+//
+// The Xray core ships as libs/libv2ray.aar (consumed by the fileTree
+// dependency below). It used to be copied by hand after every fresh clone,
+// and without it compilation fails with unresolved `go.Seq` / `libv2ray.*`
+// references. This task mirrors the official v2rayNG GitHub Actions step
+// ("Download libv2ray" in .github/workflows/build.yml): it fetches the
+// official AndroidLibXrayLite release AAR. The version is pinned to the tag
+// of the AndroidLibXrayLite submodule (b5a3770 = v26.11.9); when the
+// submodule is ever bumped, update this pin to its new tag. The download
+// runs once (skipped when the file already exists, e.g. in CI where the
+// workflow step provides it) and is verified to be a real ZIP/AAR before
+// being installed, so a failed download never leaves a corrupt file behind.
+val libv2rayVersion = "v26.11.9"
+val libv2rayAarFile = layout.projectDirectory.file("libs/libv2ray.aar")
+val downloadLibv2ray by tasks.registering {
+    description = "Downloads the pinned official libv2ray.aar ($libv2rayVersion) into app/libs."
+    outputs.file(libv2rayAarFile)
+    onlyIf { !libv2rayAarFile.asFile.isFile }
+    doLast {
+        val target = libv2rayAarFile.asFile
+        target.parentFile.mkdirs()
+        val temp = File(target.parentFile, "libv2ray.aar.download")
+        temp.delete()
+        val url = java.net.URL(
+            "https://github.com/2dust/AndroidLibXrayLite/releases/download/" +
+                "$libv2rayVersion/libv2ray.aar"
+        )
+        try {
+            val connection = url.openConnection() as java.net.HttpURLConnection
+            connection.instanceFollowRedirects = true
+            connection.connectTimeout = 30_000
+            connection.readTimeout = 120_000
+            connection.setRequestProperty("User-Agent", "v2rayNG-Gradle")
+            connection.inputStream.use { input ->
+                temp.outputStream().use { output -> input.copyTo(output) }
+            }
+            val bytes = temp.readBytes()
+            require(bytes.size > 1_000_000 && bytes[0] == 'P'.code.toByte() && bytes[1] == 'K'.code.toByte()) {
+                "downloaded file is not a valid AAR (${bytes.size} bytes)"
+            }
+            if (!temp.renameTo(target)) {
+                temp.copyTo(target, overwrite = true)
+                temp.delete()
+            }
+            logger.lifecycle("Downloaded libv2ray.aar $libv2rayVersion (${bytes.size} bytes) to $target")
+        } catch (e: Exception) {
+            temp.delete()
+            throw GradleException(
+                "Failed to download libv2ray.aar $libv2rayVersion from the official " +
+                    "AndroidLibXrayLite release. Check your internet connection and retry " +
+                    "the Gradle sync/build.", e
+            )
+        }
+    }
+}
+tasks.named("preBuild") { dependsOn(downloadLibv2ray) }
+
 // Same packaging-guard idea for the AmneziaWG tunnel: the WireGuard section's
 // engine classes live in libs/amneziawg-tunnel.aar (built from the pinned
 // amneziawg-android submodule). Without it the compile errors are obscure;

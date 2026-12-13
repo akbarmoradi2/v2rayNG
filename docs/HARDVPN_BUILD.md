@@ -70,6 +70,27 @@ Redmi Note 12 (Snapdragon 685 / Dimensity 1080 variants) is **arm64-v8a**.
 Linux/macOS: same steps; `ndk-build` is detected in `build/` as before and
 CI (`.github/workflows/build.yml`, ubuntu + NDK 30) is unchanged.
 
+## Fresh clone / Android Studio setup
+
+No manual native-library copying is needed:
+
+- `libv2ray.aar` (Xray core): the `downloadLibv2ray` Gradle task in
+  `V2rayNG/app/build.gradle.kts` automatically downloads the official
+  AndroidLibXrayLite release AAR — pinned to **v26.11.9**, the tag of the
+  `AndroidLibXrayLite` submodule — into `V2rayNG/app/libs/libv2ray.aar` on
+  the first sync/build, exactly like the official v2rayNG workflow's
+  "Download libv2ray" step. If the submodule is ever bumped, update the
+  `libv2rayVersion` pin to the new submodule tag. An internet connection is
+  needed for that one first download; afterwards the file is reused. In CI
+  the workflow step downloads it first and the Gradle task skips itself.
+- HEV libraries: `bash compile-hevtun.sh` (see above) stages them
+  automatically; Gradle fails packaging with an actionable message if they
+  are missing.
+- AmneziaWG tunnel AAR: one Gradle command from the pinned submodule (see
+  the AmneziaWG section above); `verifyAwgTunnelAar` guards packaging.
+
+So: clone (with submodules), open `V2rayNG/` in Android Studio, sync, build.
+
 ## Verification status
 
 Native and APK builds require a machine with JDK/Android SDK/NDK. Until a
