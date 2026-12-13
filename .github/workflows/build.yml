@@ -80,6 +80,22 @@ jobs:
         fileName: 'libv2ray.aar'
         out-file-path: V2rayNG/app/libs/
 
+    - name: Setup Go (AmneziaWG tunnel native build)
+      uses: actions/setup-go@v5
+      with:
+        go-version: '1.25.x'
+
+    - name: Build AmneziaWG tunnel AAR
+      run: |
+        echo "y" | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager \
+          --install "platforms;android-36" "ndk;26.1.10909125"
+        pushd ${{ github.workspace }}/amneziawg-android
+        chmod 755 gradlew
+        ./gradlew :tunnel:assembleRelease
+        popd
+        cp ${{ github.workspace }}/amneziawg-android/tunnel/build/outputs/aar/tunnel-release.aar \
+          ${{ github.workspace }}/V2rayNG/app/libs/amneziawg-tunnel.aar
+
     - name: Setup Java
       uses: actions/setup-java@v6.2.0
       with:

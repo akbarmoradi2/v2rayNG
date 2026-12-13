@@ -55,6 +55,15 @@ class HardVpnActivity : HelperBaseComponentActivity() {
             }
         }
 
+    private val requestWireGuardVpnPermission =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+            if (it.resultCode == RESULT_OK) {
+                viewModel.startWireGuard()
+            } else {
+                viewModel.cancelPendingConnection()
+            }
+        }
+
     private val profileEditorLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             if (result.resultCode != RESULT_OK) {
@@ -109,6 +118,7 @@ class HardVpnActivity : HelperBaseComponentActivity() {
         HardVpnApp(
             viewModel = viewModel,
             onConnectRequest = { domain -> requestConnect(domain) },
+            onWireGuardConnectRequest = { profileId -> requestWireGuardConnect(profileId) },
             onDisconnect = { viewModel.disconnect() },
             onImportClipboard = { importClipboard() },
             onManualEntry = { type -> openManualEntry(type) },
@@ -128,6 +138,24 @@ class HardVpnActivity : HelperBaseComponentActivity() {
                 viewModel.startEngine()
             } else {
                 requestVpnPermission.launch(intent)
+            }
+        }
+    }
+
+    /**
+     * WireGuard connects go through the same Android VPN consent as Xray connects:
+     * the AmneziaWG backend's VpnService needs the system grant before it can be
+     * brought up. Ownership switching (stopping a running Xray connection first)
+     * happens inside the ViewModel gate before this permission step returns.
+     */
+    private fun requestWireGuardConnect(profileId: String) {
+        lifecycleScope.launch {
+            if (!viewModel.prepareWireGuardConnection(profileId)) return@launch
+            val intent = VpnService.prepare(this@HardVpnActivity)
+            if (intent == null) {
+                viewModel.startWireGuard()
+            } else {
+                requestWireGuardVpnPermission.launch(intent)
             }
         }
     }

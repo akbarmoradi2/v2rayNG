@@ -4,9 +4,12 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.v2ray.ang.AngApplication
+import com.v2ray.ang.ui.hardvpn.data.ConnectionOwner
 import com.v2ray.ang.ui.hardvpn.data.HardVpnConnectionCoordinator
 import com.v2ray.ang.ui.hardvpn.data.HardVpnEngine
 import com.v2ray.ang.ui.hardvpn.data.HardVpnRepository
+import com.v2ray.ang.ui.hardvpn.data.WireGuardConfigSupport
+import com.v2ray.ang.ui.hardvpn.data.WireGuardEngine
 import com.v2ray.ang.ui.hardvpn.data.toOwner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -57,7 +60,7 @@ data class HardVpnUiState(
     val importing: Boolean = false,
     val pingRunning: Boolean = false,
     val banner: UiBanner? = null,
-    val dns: DnsUiState = DnsUiState(),
+    val wireGuard: WireGuardUiState = WireGuardUiState(),
 ) {
     val isConnected: Boolean get() = phase == ConnectionPhase.Connected
     val isBusy: Boolean get() = phase == ConnectionPhase.Connecting ||
@@ -76,6 +79,11 @@ class HardVpnViewModel(application: Application) : AndroidViewModel(application)
     private val app = application as AngApplication
     val repository = HardVpnRepository(app)
     private val engine = HardVpnEngine(app)
+    private val wireGuardEngine = WireGuardEngine(app)
+
+    /** Profile chosen by [prepareWireGuardConnection], consumed by [startWireGuard]. */
+    @Volatile
+    private var pendingWireGuardProfileId: String? = null
 
     private val _uiState = MutableStateFlow(HardVpnUiState())
     val uiState: StateFlow<HardVpnUiState> = _uiState.asStateFlow()
@@ -236,6 +244,29 @@ class HardVpnViewModel(application: Application) : AndroidViewModel(application)
 
         // Central mutual exclusion: a connection owned by another section must be fully
         // stopped (confirmed by the daemon's stopped state) before this one may start.
+        // A running WireGuard tunnel holds the same single Android VPN slot, so it is
+        // stopped through its own backend first in that case. The backend is asked
+        // directly (not just the UI flag): UP *or UNKNOWN* blocks Xray until the
+        // tunnel's termination is positively confirmed DOWN.
+        val wireGuardState = withContext(Dispatchers.IO) { wireGuardEngine.state() }
+        if (wireGuardState != WireGuardEngine.TunnelState.DOWN) {
+            stopWireGuardAndAwait()
+            if (!HardVpnConnectionCoordinator.isCurrent(operation) ||
+                _uiState.value.phase == ConnectionPhase.Error
+            ) {
+                connectGuard.set(false)
+                return false
+            }
+        }
+        if (_uiState.value.isConnected && _uiState.value.wireGuard.activeProfileId != null) {
+            stopWireGuardAndAwait()
+            if (!HardVpnConnectionCoordinator.isCurrent(operation) ||
+                _uiState.value.phase == ConnectionPhase.Error
+            ) {
+                connectGuard.set(false)
+                return false
+            }
+        }
         if (_uiState.value.isConnected) {
             stopEngineAndAwait()
             if (!HardVpnConnectionCoordinator.isCurrent(operation) ||
@@ -355,12 +386,44 @@ class HardVpnViewModel(application: Application) : AndroidViewModel(application)
         connectGuard.set(false)
         if (_uiState.value.phase == ConnectionPhase.Connecting) {
             _uiState.value = _uiState.value.copy(phase = ConnectionPhase.Disconnecting)
-            engine.stop()
+            // A WireGuard attempt is cancelled through its own backend; the
+            // operation invalidation above also stops a late UP result from
+            // ever being presented as Connected.
+            if (_uiState.value.wireGuard.activeProfileId != null) {
+                // Verified teardown: Disconnected is only reported after the
+                // backend positively confirms DOWN. On UP/UNKNOWN the error
+                // state is kept and ownership is NOT released, so Xray can
+                // never start over a possibly-live WireGuard tunnel.
+                viewModelScope.launch {
+                    if (disconnectWireGuardAndVerify()) {
+                        HardVpnConnectionCoordinator.markIdle()
+                        _uiState.value = _uiState.value.copy(
+                            phase = ConnectionPhase.Disconnected,
+                            statusMessage = null,
+                            sessionStartedAt = 0L,
+                            wireGuard = _uiState.value.wireGuard.copy(activeProfileId = null),
+                        )
+                    } else {
+                        _uiState.value = _uiState.value.copy(
+                            phase = ConnectionPhase.Error,
+                            statusMessage = "The WireGuard tunnel could not be confirmed stopped. Try again.",
+                        )
+                    }
+                }
+            } else {
+                engine.stop()
+            }
         }
     }
 
     fun disconnect() {
         if (_uiState.value.phase == ConnectionPhase.Disconnecting) return
+        // A WireGuard-owned connection is stopped through the AmneziaWG backend;
+        // anything else is the Xray daemon's.
+        if (_uiState.value.wireGuard.activeProfileId != null) {
+            disconnectWireGuard()
+            return
+        }
         HardVpnConnectionCoordinator.nextOperation()
         connectTimeoutJob?.cancel()
         connectGuard.set(false)
@@ -489,7 +552,7 @@ class HardVpnViewModel(application: Application) : AndroidViewModel(application)
         )
         if (!initialized) {
             initialized = true
-            refreshDns()
+            refreshWireGuard()
         }
     }
 
@@ -762,87 +825,199 @@ class HardVpnViewModel(application: Application) : AndroidViewModel(application)
     }
 
     // ------------------------------------------------------------------
-    // DNS Gaming
+    // WireGuard (AmneziaWG)
     // ------------------------------------------------------------------
 
-    fun refreshDns() {
+    fun refreshWireGuard() {
         _uiState.value = _uiState.value.copy(
-            dns = DnsUiState(
-                profiles = repository.dnsProfiles(),
-                activeProfileId = repository.activeDnsProfileId(),
-                remoteDns = repository.currentRemoteDns(),
-                vpnDns = repository.currentVpnDns(),
+            wireGuard = _uiState.value.wireGuard.copy(
+                profiles = repository.wireGuardProfiles(),
             )
         )
     }
 
-    fun saveDnsProfile(profile: DnsProfile) {
-        val saved = repository.saveDnsProfile(profile)
-        refreshDns()
-        showBanner(
-            if (saved) {
-                "DNS profile saved"
-            } else {
-                "Enter a valid IPv4 or IPv6 resolver address"
-            },
-            isError = !saved,
-        )
-    }
-
-    fun deleteDnsProfile(profileId: String) {
-        repository.removeDnsProfile(profileId)
-        refreshDns()
-        showBanner("DNS profile deleted")
-    }
-
-    fun applyDnsPreset(name: String, primary: String, secondary: String) {
-        applyDnsValue(profileId = null, name = name, primary = primary, secondary = secondary)
-    }
-
-    fun applyDnsProfile(profile: DnsProfile) {
-        applyDnsValue(profile.id, profile.name, profile.primary, profile.secondary)
-    }
-
-    private fun applyDnsValue(
-        profileId: String?,
-        name: String,
-        primary: String,
-        secondary: String,
-    ) {
-        val applied = repository.applyDns(profileId, primary, secondary)
-        if (!applied) {
-            showBanner("Enter a valid IPv4 or IPv6 resolver address", isError = true)
+    /**
+     * Imports a manually supplied AmneziaWG/WireGuard configuration. The text is first
+     * structurally summarized, then validated by the genuine AmneziaWG parser; only a
+     * configuration the real engine accepts is stored. The UI receives just the profile
+     * projection (name + metadata) — never the configuration contents.
+     */
+    fun importWireGuardConfig(name: String, configText: String) {
+        val summary = WireGuardConfigSupport.summarize(configText)
+        if (summary.error != null) {
+            showBanner(summary.error, isError = true)
             return
         }
-        val running = _uiState.value.phase == ConnectionPhase.Connected
-        if (running) {
-            // DNS is read when the core starts, so the tunnel must be restarted to apply it.
-            engine.restartIfRunning()
-        }
-        refreshDns()
         _uiState.value = _uiState.value.copy(
-            dns = _uiState.value.dns.copy(runningTunnelNeedsReconnect = running)
+            wireGuard = _uiState.value.wireGuard.copy(importing = true)
         )
-        showBanner(
-            when {
-                running -> "$name applied. Reconnecting to activate it."
-                else -> "$name applied. It will be used on the next connection."
+        viewModelScope.launch {
+            val valid = withContext(Dispatchers.IO) {
+                runCatching { wireGuardEngine.parse(configText) }.isSuccess
             }
-        )
+            _uiState.value = _uiState.value.copy(
+                wireGuard = _uiState.value.wireGuard.copy(importing = false)
+            )
+            if (!valid) {
+                showBanner("The AmneziaWG engine rejected this configuration", isError = true)
+                return@launch
+            }
+            val saved = withContext(Dispatchers.IO) {
+                repository.saveWireGuardProfile(name, configText, summary)
+            }
+            refreshWireGuard()
+            showBanner(
+                if (saved != null) "WireGuard profile imported" else "Profile could not be saved",
+                isError = saved == null,
+            )
+        }
+    }
+
+    fun deleteWireGuardProfile(profileId: String) {
+        if (_uiState.value.wireGuard.activeProfileId == profileId && _uiState.value.isConnected) {
+            showBanner("Disconnect the active WireGuard profile first", isError = true)
+            return
+        }
+        repository.removeWireGuardProfile(profileId)
+        refreshWireGuard()
+        showBanner("WireGuard profile deleted")
     }
 
     /**
-     * Clears the DNS resolvers previously applied from DNS Gaming. This only removes
-     * HardVPN's own DNS settings; it never touches another app's VPN or system DNS.
+     * Pre-connect gate for WireGuard, mirroring [prepareConnection]: refuses while another
+     * operation is in flight, and fully stops a running Xray connection (confirmed by the
+     * daemon) before the AmneziaWG tunnel may take over the Android VPN slot.
      */
-    fun deactivateDns() {
-        val cleared = repository.clearDns()
-        refreshDns()
-        showBanner(
-            if (cleared) "DNS settings cleared. They will no longer be applied."
-            else "DNS settings could not be cleared on this device",
-            isError = !cleared,
+    suspend fun prepareWireGuardConnection(profileId: String): Boolean {
+        if (connectGuard.get() || _uiState.value.isBusy) return false
+        if (_uiState.value.isConnected && _uiState.value.wireGuard.activeProfileId == profileId) return false
+        connectGuard.set(true)
+        connectionOperation = HardVpnConnectionCoordinator.nextOperation()
+        val operation = connectionOperation
+        HardVpnConnectionCoordinator.markPending(ConnectionOwner.WireGuard)
+
+        if (_uiState.value.isConnected && _uiState.value.wireGuard.activeProfileId == null) {
+            stopEngineAndAwait()
+            if (!HardVpnConnectionCoordinator.isCurrent(operation) ||
+                _uiState.value.phase == ConnectionPhase.Error
+            ) {
+                connectGuard.set(false)
+                return false
+            }
+        }
+        if (repository.wireGuardConfigText(profileId) == null) {
+            connectGuard.set(false)
+            HardVpnConnectionCoordinator.markIdle()
+            showBanner("WireGuard profile is missing. Import it again.", isError = true)
+            return false
+        }
+        pendingWireGuardProfileId = profileId
+        return true
+    }
+
+    /** Called after VpnService permission was granted (or when none was needed). */
+    fun startWireGuard() {
+        val profileId = pendingWireGuardProfileId
+        if (profileId == null) {
+            connectGuard.set(false)
+            return
+        }
+        val operation = connectionOperation
+        _uiState.value = _uiState.value.copy(
+            phase = ConnectionPhase.Connecting,
+            statusMessage = null,
+            wireGuard = _uiState.value.wireGuard.copy(activeProfileId = profileId),
         )
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val text = repository.wireGuardConfigText(profileId)
+                        ?: throw IllegalStateException("profile missing")
+                    wireGuardEngine.connect(text)
+                }
+            }
+            if (!HardVpnConnectionCoordinator.isCurrent(operation)) {
+                // Superseded/cancelled while the backend was connecting: tear the
+                // tunnel back down so a late UP never survives invisibly.
+                withContext(Dispatchers.IO) { runCatching { wireGuardEngine.disconnect() } }
+                return@launch
+            }
+            connectGuard.set(false)
+            if (result.isSuccess && result.getOrNull()?.name == "UP") {
+                HardVpnConnectionCoordinator.markActive(ConnectionOwner.WireGuard)
+                _uiState.value = _uiState.value.copy(
+                    phase = ConnectionPhase.Connected,
+                    sessionStartedAt = System.currentTimeMillis(),
+                )
+            } else {
+                HardVpnConnectionCoordinator.markIdle()
+                _uiState.value = _uiState.value.copy(
+                    phase = ConnectionPhase.Error,
+                    statusMessage = "The WireGuard tunnel could not start",
+                    wireGuard = _uiState.value.wireGuard.copy(activeProfileId = null),
+                )
+            }
+        }
+    }
+
+    fun disconnectWireGuard() {
+        if (_uiState.value.phase == ConnectionPhase.Disconnecting) return
+        HardVpnConnectionCoordinator.nextOperation()
+        connectGuard.set(false)
+        _uiState.value = _uiState.value.copy(phase = ConnectionPhase.Disconnecting)
+        viewModelScope.launch {
+            if (disconnectWireGuardAndVerify()) {
+                HardVpnConnectionCoordinator.markIdle()
+                _uiState.value = _uiState.value.copy(
+                    phase = ConnectionPhase.Disconnected,
+                    statusMessage = null,
+                    sessionStartedAt = 0L,
+                    wireGuard = _uiState.value.wireGuard.copy(activeProfileId = null),
+                )
+            } else {
+                // Still UP, or state UNKNOWN: keep the profile marked active and
+                // keep ownership; never claim Disconnected without confirmation.
+                _uiState.value = _uiState.value.copy(
+                    phase = ConnectionPhase.Error,
+                    statusMessage = "The WireGuard tunnel could not be confirmed stopped. Try again.",
+                )
+            }
+        }
+    }
+
+    /**
+     * Requests a WireGuard disconnect on IO and polls the backend until it
+     * positively reports DOWN. Returns false on UP or UNKNOWN at the deadline:
+     * a failed state query is never treated as proof the tunnel stopped.
+     */
+    private suspend fun disconnectWireGuardAndVerify(): Boolean {
+        withContext(Dispatchers.IO) { runCatching { wireGuardEngine.disconnect() } }
+        var waited = 0L
+        while (true) {
+            val state = withContext(Dispatchers.IO) { wireGuardEngine.state() }
+            if (state == WireGuardEngine.TunnelState.DOWN) return true
+            if (waited >= STOP_CONFIRM_TIMEOUT_MS) return false
+            delay(STOP_CONFIRM_POLL_MS)
+            waited += STOP_CONFIRM_POLL_MS
+        }
+    }
+
+    /** Stops a running WireGuard tunnel; only a positively confirmed DOWN lets callers proceed. */
+    private suspend fun stopWireGuardAndAwait() {
+        _uiState.value = _uiState.value.copy(phase = ConnectionPhase.Disconnecting)
+        if (disconnectWireGuardAndVerify()) {
+            HardVpnConnectionCoordinator.markIdle()
+            _uiState.value = _uiState.value.copy(
+                phase = ConnectionPhase.Disconnected,
+                sessionStartedAt = 0L,
+                wireGuard = _uiState.value.wireGuard.copy(activeProfileId = null),
+            )
+        } else {
+            _uiState.value = _uiState.value.copy(
+                phase = ConnectionPhase.Error,
+                statusMessage = "The previous connection did not stop. Try again.",
+            )
+        }
     }
 
     fun requestEngineRestart() {
@@ -864,7 +1039,7 @@ class HardVpnViewModel(application: Application) : AndroidViewModel(application)
     fun onDestinationSelected(destination: HardVpnDestination) {
         _uiState.value = _uiState.value.copy(destination = destination)
         if (destination == HardVpnDestination.ImportConfig) loadManual()
-        if (destination == HardVpnDestination.DnsGaming) refreshDns()
+        if (destination == HardVpnDestination.WireGuard) refreshWireGuard()
     }
 
     override fun onCleared() {

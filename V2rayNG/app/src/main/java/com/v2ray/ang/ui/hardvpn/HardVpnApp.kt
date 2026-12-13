@@ -42,6 +42,7 @@ private const val BANNER_AUTO_DISMISS_MS = 2_000L
 fun HardVpnApp(
     viewModel: HardVpnViewModel,
     onConnectRequest: (ConfigDomain) -> Unit,
+    onWireGuardConnectRequest: (String) -> Unit,
     onDisconnect: () -> Unit,
     onImportClipboard: () -> Unit,
     onManualEntry: (EConfigType) -> Unit,
@@ -152,15 +153,12 @@ fun HardVpnApp(
                     onDestination = { viewModel.onDestinationSelected(it) },
                 )
 
-                HardVpnDestination.DnsGaming -> DnsGamingScreen(
+                HardVpnDestination.WireGuard -> WireGuardScreen(
                     state = state,
-                    onApplyPreset = { name, primary, secondary ->
-                        viewModel.applyDnsPreset(name, primary, secondary)
-                    },
-                    onApplyProfile = { viewModel.applyDnsProfile(it) },
-                    onSaveProfile = { viewModel.saveDnsProfile(it) },
-                    onDeleteProfile = { viewModel.deleteDnsProfile(it) },
-                    onDeactivateDns = { viewModel.deactivateDns() },
+                    onImport = { name, text -> viewModel.importWireGuardConfig(name, text) },
+                    onConnect = { profileId -> onWireGuardConnectRequest(profileId) },
+                    onDisconnect = { viewModel.disconnect() },
+                    onDeleteProfile = { viewModel.deleteWireGuardProfile(it) },
                     onDestination = { viewModel.onDestinationSelected(it) },
                 )
 

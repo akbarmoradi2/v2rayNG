@@ -192,9 +192,36 @@ val verifyHevJniLibs by tasks.registering {
 tasks.matching { it.name.startsWith("merge") && it.name.endsWith("NativeLibs") }
     .configureEach { dependsOn(verifyHevJniLibs) }
 
+// Same packaging-guard idea for the AmneziaWG tunnel: the WireGuard section's
+// engine classes live in libs/amneziawg-tunnel.aar (built from the pinned
+// amneziawg-android submodule). Without it the compile errors are obscure;
+// fail packaging with the exact remediation instead.
+val verifyAwgTunnelAar by tasks.registering {
+    description = "Verifies the AmneziaWG tunnel AAR exists in app/libs."
+    doLast {
+        if (!layout.projectDirectory.file("libs/amneziawg-tunnel.aar").asFile.isFile) {
+            throw GradleException(
+                "Missing libs/amneziawg-tunnel.aar. Build it from the pinned " +
+                    "amneziawg-android submodule (Go + NDK required): " +
+                    "cd amneziawg-android && ./gradlew :tunnel:assembleRelease, then copy " +
+                    "tunnel/build/outputs/aar/tunnel-release.aar to " +
+                    "V2rayNG/app/libs/amneziawg-tunnel.aar. See docs/HARDVPN_BUILD.md."
+            )
+        }
+    }
+}
+tasks.matching { it.name.startsWith("merge") && it.name.endsWith("NativeLibs") }
+    .configureEach { dependsOn(verifyAwgTunnelAar) }
+
 dependencies {
     // Core Libraries
     implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar", "*.jar"))))
+
+    // AmneziaWG tunnel AAR (libs/amneziawg-tunnel.aar, built from the pinned
+    // amneziawg-android submodule — see docs/HARDVPN_BUILD.md) is a flat-file
+    // dependency, so its own Maven dependencies are declared here explicitly.
+    implementation("androidx.annotation:annotation:1.7.1")
+    implementation("androidx.collection:collection:1.4.0")
 
     // AndroidX Core Libraries
     implementation(libs.androidx.core.ktx)
