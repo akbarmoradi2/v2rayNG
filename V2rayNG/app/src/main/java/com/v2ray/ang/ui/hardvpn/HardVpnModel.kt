@@ -234,7 +234,6 @@ private fun normalizeCountryCode(code: String): String =
 
 fun countryDisplayName(code: String?): String? =
     code?.let { KNOWN_COUNTRY_NAMES[it] }
-}
 
 /** Locale-independent lower-case country code used for optional `flag_xx` drawables. */
 fun flagDrawableName(countryCode: String?): String? {
