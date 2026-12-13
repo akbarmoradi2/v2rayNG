@@ -83,16 +83,23 @@ No manual native-library copying is needed:
   `libv2rayVersion` pin to the new submodule tag. An internet connection is
   needed for that one first download; afterwards the file is reused. In CI
   the workflow step downloads it first and the Gradle task skips itself.
-- HEV libraries: `bash compile-hevtun.sh` (see above) stages them
-  automatically; Gradle fails packaging with an actionable message if they
-  are missing.
+- HEV libraries: the `buildHevJniLibs` Gradle task runs
+  `bash compile-hevtun.sh` automatically on the first build when the staged
+  libraries are missing (on Windows it locates Git Bash itself and passes
+  the SDK's NDK as `NDK_HOME`); existing staged libraries are reused.
+  Prerequisites: the `hev-socks5-tunnel` submodule, an installed Android
+  NDK, and on Windows Git for Windows. Running the script manually is still
+  possible but no longer required.
 - AmneziaWG tunnel AAR: built automatically by the `buildAwgTunnelAar`
-  Gradle task from the pinned submodule on first sync/build (prerequisites:
-  Go 1.25 on PATH, Android SDK platform 36 and NDK 26.1.10909125; the task
-  fails with those exact instructions when they are missing).
-  `verifyAwgTunnelAar` additionally guards packaging. Building it manually
-  as described in the AmneziaWG section below is still possible but no
-  longer required.
+  Gradle task from the pinned submodule on first sync/build. **No Go
+  installation is needed**: the submodule's own `libwg-go` Makefile
+  downloads its pinned Go toolchain into the Gradle cache and builds
+  amneziawg-go with it (internet needed for that one-time download).
+  Prerequisites: the submodule checkout plus Android SDK platform 36 and
+  NDK 26.1.10909125 (AGP can auto-download them when SDK licenses are
+  accepted). `verifyAwgTunnelAar` additionally guards packaging and depends
+  on the generation task, so verification never runs before generation.
+  Building manually as described below is still possible but not required.
 
 So: clone (with submodules), open `V2rayNG/` in Android Studio, sync, build.
 
@@ -113,9 +120,10 @@ The WireGuard tab runs the genuine AmneziaWG engine, not a reimplementation:
   (commit `5c16489e2cd9ed3a0a7a27c7445bba5238132f86`), with its nested
   submodules (incl. `tunnel/tools/libwg-go`, i.e. amneziawg-go). Fetch with
   `git submodule update --init --recursive`.
-- Build the tunnel library once (requires Go 1.25, JDK 21, Android SDK
-  platform 36 and NDK `26.1.10909125` — the versions the upstream project
-  itself pins):
+- Build the tunnel library once (requires JDK 21, Android SDK platform 36
+  and NDK `26.1.10909125` — the versions the upstream project itself pins;
+  its Go toolchain is downloaded automatically by the submodule's own
+  `libwg-go` Makefile, no Go installation is required):
 
   ```bash
   cd amneziawg-android
