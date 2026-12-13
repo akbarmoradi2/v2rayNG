@@ -297,7 +297,9 @@ tasks.named("preBuild") { dependsOn(downloadLibv2ray) }
 // clear error): Go 1.25 on PATH, Android SDK platform 36 and NDK
 // 26.1.10909125 installed in the SDK Gradle uses.
 val awgAarFile = layout.projectDirectory.file("libs/amneziawg-tunnel.aar")
-val awgSubmoduleDir = layout.projectDirectory.asFile.parentFile.resolve("amneziawg-android")
+// The submodule lives at the repository root; the :app project directory is
+// <repo>/V2rayNG/app, so two levels up.
+val awgSubmoduleDir = layout.projectDirectory.asFile.parentFile.parentFile.resolve("amneziawg-android")
 val awgBuiltAar = awgSubmoduleDir.resolve("tunnel/build/outputs/aar/tunnel-release.aar")
 
 fun isValidAwgAar(file: File): Boolean {
