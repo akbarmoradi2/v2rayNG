@@ -55,42 +55,6 @@ class HardVpnActivity : HelperBaseComponentActivity() {
             }
         }
 
-    /**
-     * Storage Access Framework picker for WireGuard .conf files. No storage
-     * permission is requested; the user grants access to the single file they
-     * pick. Contents are read here and handed to the ViewModel, which validates
-     * them with the genuine AmneziaWG parser before anything is saved.
-     */
-    private val pickWireGuardConfig =
-        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri == null) return@registerForActivityResult
-            try {
-                val text = contentResolver.openInputStream(uri)?.use { input ->
-                    input.readBytes().toString(Charsets.UTF_8)
-                }.orEmpty()
-                if (text.isBlank()) {
-                    viewModel.showBanner("The selected file is empty", isError = true)
-                    return@registerForActivityResult
-                }
-                viewModel.importWireGuardConfig(wireGuardDisplayName(uri), text)
-            } catch (e: Exception) {
-                LogUtil.e(AppConfig.TAG, "HardVPN: failed to read WireGuard file", e)
-                viewModel.showBanner("The selected file could not be read", isError = true)
-            }
-        }
-
-    private fun wireGuardDisplayName(uri: android.net.Uri): String {
-        val name = try {
-            contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
-                ?.use { cursor ->
-                    if (cursor.moveToFirst()) cursor.getString(0) else null
-                }
-        } catch (e: Exception) {
-            null
-        }
-        return com.v2ray.ang.ui.hardvpn.data.WireGuardConfigSupport.suggestedName(name)
-    }
-
     private val requestWireGuardVpnPermission =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
             if (it.resultCode == RESULT_OK) {
@@ -155,9 +119,6 @@ class HardVpnActivity : HelperBaseComponentActivity() {
             viewModel = viewModel,
             onConnectRequest = { domain -> requestConnect(domain) },
             onWireGuardConnectRequest = { profileId -> requestWireGuardConnect(profileId) },
-            onWireGuardPickFile = {
-                pickWireGuardConfig.launch(arrayOf("text/plain", "application/octet-stream", "*/*"))
-            },
             onDisconnect = { viewModel.disconnect() },
             onImportClipboard = { importClipboard() },
             onManualEntry = { type -> openManualEntry(type) },

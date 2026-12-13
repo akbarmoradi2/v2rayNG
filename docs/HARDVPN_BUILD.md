@@ -104,7 +104,7 @@ The WireGuard tab runs the genuine AmneziaWG engine, not a reimplementation:
   APK build. Never substitute a downloaded or hand-written tunnel binary.
 - App-side integration is `ui/hardvpn/data/WireGuardEngine.kt` (thin wrapper
   over `org.amnezia.awg.backend.GoBackend` / `Config.parse`) plus the
-  WireGuard section UI. Imported `.conf` files are validated by the genuine
+  WireGuard section UI. Pasted configurations are validated by the genuine
   AmneziaWG parser and stored **encrypted at rest**: AES-256/GCM ciphertext
   (`files/wireguard/<id>.conf.enc`) under a non-exportable Android
   Keystore key, so private keys never sit in plaintext files, preferences,

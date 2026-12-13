@@ -41,7 +41,6 @@ import androidx.compose.ui.unit.sp
 fun WireGuardScreen(
     state: HardVpnUiState,
     onImport: (name: String, configText: String) -> Unit,
-    onPickFile: () -> Unit,
     onConnect: (profileId: String) -> Unit,
     onDisconnect: () -> Unit,
     onDeleteProfile: (String) -> Unit,
@@ -128,13 +127,6 @@ fun WireGuardScreen(
                             },
                             modifier = Modifier.fillMaxWidth(),
                             enabled = configText.isNotBlank() && !state.wireGuard.importing,
-                        )
-                        PrimaryButton(
-                            text = "Import from .conf file",
-                            onClick = onPickFile,
-                            modifier = Modifier.fillMaxWidth(),
-                            outlined = true,
-                            enabled = !state.wireGuard.importing,
                         )
                     }
                 }

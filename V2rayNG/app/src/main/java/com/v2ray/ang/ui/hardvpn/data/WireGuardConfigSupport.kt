@@ -76,11 +76,4 @@ object WireGuardConfigSupport {
         }
         return Summary(peers, amnezia, error)
     }
-
-    /** Suggested display name from a file name such as `office-awg.conf`; never from config contents. */
-    fun suggestedName(fileName: String?): String {
-        val base = fileName?.substringAfterLast('/')?.substringAfterLast('\\')
-            ?.removeSuffix(".conf")?.trim().orEmpty()
-        return base.take(48)
-    }
 }

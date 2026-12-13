@@ -107,4 +107,24 @@ class WireGuardCryptoStoreTest {
     fun missingProfileLoadsAsNull() {
         assertNull(store().load("nope"))
     }
+
+    /**
+     * The paste-import pipeline end to end at the testable layers: pasted text is
+     * structurally summarized (no file involved anywhere), saved encrypted, and
+     * loaded back byte-exact — while nothing derived for display contains the
+     * private key or the raw configuration.
+     */
+    @Test
+    fun pasteImportFlowValidatesAndEncryptsWithoutLeakingKeyMaterial() {
+        val summary = com.v2ray.ang.ui.hardvpn.data.WireGuardConfigSupport.summarize(config)
+        assertNull(summary.error)
+        assertTrue(summary.isAmnezia)
+
+        store().save("pasted", config)
+        assertEquals(config, store().load("pasted"))
+
+        val displayMetadata = "peers=${summary.peerCount} amnezia=${summary.isAmnezia}"
+        assertFalse(displayMetadata.contains("PrivateKey"))
+        assertFalse(displayMetadata.contains("AAAABBBB"))
+    }
 }

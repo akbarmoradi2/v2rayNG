@@ -85,10 +85,4 @@ class WireGuardConfigSupportTest {
         assertEquals("Missing [Peer] section", WireGuardConfigSupport.summarize(noPeer).error)
     }
 
-    @Test
-    fun suggestedNameComesFromFileNameOnly() {
-        assertEquals("office-awg", WireGuardConfigSupport.suggestedName("office-awg.conf"))
-        assertEquals("office-awg", WireGuardConfigSupport.suggestedName("/storage/emulated/0/office-awg.conf"))
-        assertEquals("", WireGuardConfigSupport.suggestedName(null))
-    }
 }
