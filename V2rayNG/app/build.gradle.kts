@@ -1036,6 +1036,40 @@ val awgAarFile = layout.projectDirectory.file("libs/amneziawg-tunnel.aar")
 val awgSubmoduleDir = layout.projectDirectory.asFile.parentFile.parentFile.resolve("amneziawg-android")
 val awgBuiltAar = awgSubmoduleDir.resolve("tunnel/build/outputs/aar/tunnel-release.aar")
 
+/**
+ * Apply amneziawg-windows.patch (repository root) to the pinned
+ * amneziawg-android checkout: Windows host-compiler selection for elf-cleaner,
+ * plus portable locking and a Windows Go toolchain download in libwg-go.
+ * Idempotent — a reverse check first reports "already applied"; otherwise a
+ * forward check must succeed or the build stops with git's own diagnostic
+ * instead of failing later inside CMake/make.
+ */
+fun applyAwgWindowsPatch(submoduleDir: File) {
+    val patchFile = repoRootDir.resolve("amneziawg-windows.patch")
+    if (!patchFile.isFile) {
+        throw GradleException("missing ${patchFile.name} at the repository root")
+    }
+    fun git(vararg args: String): Pair<Int, String> {
+        val process = ProcessBuilder(listOf("git", "-C", submoduleDir.absolutePath) + args)
+            .redirectErrorStream(true)
+            .start()
+        val output = process.inputStream.bufferedReader().readText()
+        return process.waitFor() to output
+    }
+    val (reverseOk, _) = git("apply", "--reverse", "--check", patchFile.absolutePath)
+    if (reverseOk == 0) return // already applied on a previous run
+    val (forwardOk, output) = git("apply", "--check", patchFile.absolutePath)
+    if (forwardOk != 0) {
+        throw GradleException(
+            "amneziawg-windows.patch does not apply to the pinned amneziawg-android checkout:\n" + output
+        )
+    }
+    val (applied, applyOutput) = git("apply", patchFile.absolutePath)
+    if (applied != 0) {
+        throw GradleException("failed to apply amneziawg-windows.patch:\n" + applyOutput)
+    }
+}
+
 fun isValidAwgAar(file: File): Boolean {
     if (!file.isFile || file.length() < 100_000) return false
     return try {
@@ -1065,6 +1099,10 @@ val buildAwgTunnelAar by tasks.registering(Exec::class) {
                 "Clone with submodules: git clone --recurse-submodules, or run " +
                 "git submodule update --init --recursive."
         }
+        // Apply the Windows-compat patch for the pinned submodule (host-compiler
+        // selection for elf-cleaner; portable locking + Windows Go toolchain in
+        // libwg-go). Idempotent — never changes the submodule pin.
+        applyAwgWindowsPatch(awgSubmoduleDir)
         // The nested AGP pins ndkVersion = 26.1.10909125, so the exact pinned
         // NDK must exist under a candidate SDK root — a legacy ndk-bundle or
         // $NDK_HOME substitute cannot satisfy it. Install it through the
