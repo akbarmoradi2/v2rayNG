@@ -47,10 +47,10 @@ index 8557c5ab..0b9df566 100644
 +    message(STATUS "AmneziaWG: no host C compiler found; skipping elf-cleaner post-processing (libwg.so and libwg-quick.so are still built)")
 +endif()
 diff --git a/tunnel/tools/libwg-go/Makefile b/tunnel/tools/libwg-go/Makefile
-index 9b9c081f..3021d169 100644
+index 9b9c081f..d7504caa 100644
 --- a/tunnel/tools/libwg-go/Makefile
 +++ b/tunnel/tools/libwg-go/Makefile
-@@ -21,17 +21,44 @@ export GOOS := android
+@@ -21,29 +21,64 @@
  export CGO_ENABLED := 1
  
  GO_VERSION := 1.24.2
@@ -75,37 +75,57 @@ index 9b9c081f..3021d169 100644
  GO_HASH_linux-amd64 := 68097bd680839cbc9d464a0edce4f7c333975e27a90246890e9f1078c7e702ad
 +# From https://go.dev/dl/?mode=json&include=all for go1.24.2.windows-amd64.zip.
 +GO_HASH_windows-amd64 := 29c553aabee0743e2ffa3e9fa0cda00ef3b3cc4ff0bc92007f31f80fd69892e1
-+# flock(1) is util-linux only and absent on Windows. It only guards against
-+# concurrent make invocations of the same rule; the Gradle build runs make once
-+# per ABI, so there the same recipe runs unlocked through the shell's eval.
-+HAVE_FLOCK := $(shell command -v flock 2>/dev/null)
-+LOCK = $(if $(HAVE_FLOCK),flock "$@.lock" -c,eval)
-+# Windows: the Go archive unpacks to a top-level go/ directory; System32 tar is
-+# bsdtar, which reads zip archives (Git Bash's GNU tar cannot).
++# CMake passes mixed Windows/POSIX paths. Normalize them for both MSYS tools
++# and native tar, and quote them for the shell.
++AWG_SHELL_PATH = $(if $(filter windows,$(GO_HOST_OS)),$(shell cygpath -m "$(1)"),$(1))
++AWG_TARGET = $(call AWG_SHELL_PATH,$@)
++AWG_TARGET_DIR = $(call AWG_SHELL_PATH,$(patsubst %/,%,$(dir $@)))
++AWG_GO_ARCHIVE = $(call AWG_SHELL_PATH,$<)
++AWG_GO_UNPACK_DIR = $(AWG_TARGET_DIR).unpack
++# Every ABI shares generated-src; serialize preparation even when flock is
++# unavailable. The Go lock is outside its directory so cleanup cannot remove it.
++AWG_LOCK = $(if $(filter %.prepared,$@),$(AWG_TARGET_DIR).lock.d,$(AWG_TARGET).lock.d)
++LOCK = lock="$(AWG_LOCK)"; i=0; while ! mkdir "$$lock" 2>/dev/null; do if [ $$i -ge 300 ]; then echo "Timed out waiting for $$lock" >&2; exit 1; fi; i=$$((i+1)); sleep 1; done; trap 'rmdir "$$lock"' 0; trap 'exit 1' 1 2 15;
++# Windows Go archives have a top-level go/ directory. Copy its contents into
++# an explicitly created target, never move go/ onto a possibly existing target.
 +ifeq ($(GO_HOST_OS),windows)
-+EXTRACT_GO = rm -rf "$(dir $@)" "$(dir $@)../.go-$(GO_VERSION).unpack" && mkdir -p "$(dir $@)../.go-$(GO_VERSION).unpack" && /c/Windows/System32/tar.exe -C "$(dir $@)../.go-$(GO_VERSION).unpack" -xf "$^" && mv "$(dir $@)../.go-$(GO_VERSION).unpack/go" "$(dir $@)" && rmdir "$(dir $@)../.go-$(GO_VERSION).unpack"
++EXTRACT_GO = rm -rf "$(AWG_TARGET_DIR)" "$(AWG_GO_UNPACK_DIR)" && mkdir -p "$(AWG_TARGET_DIR)" "$(AWG_GO_UNPACK_DIR)" && /c/Windows/System32/tar.exe -C "$(AWG_GO_UNPACK_DIR)" -xf "$(AWG_GO_ARCHIVE)" && cp -a "$(AWG_GO_UNPACK_DIR)/go/." "$(AWG_TARGET_DIR)/" && rm -rf "$(AWG_GO_UNPACK_DIR)" && test -f "$(AWG_TARGET_DIR)/src/runtime/sys_linux_amd64.s"
++PATCH_GO = tr -d "\r" < goruntime-boottime-over-monotonic.diff | patch -p1 -f -N -r- -d "$(AWG_TARGET_DIR)"
 +else
-+EXTRACT_GO = tar -C "$(dir $@)" --strip-components=1 -xzf "$^"
++EXTRACT_GO = tar -C "$(AWG_TARGET_DIR)" --strip-components=1 -xzf "$(AWG_GO_ARCHIVE)"
++PATCH_GO = patch -p1 -f -N -r- -d "$(AWG_TARGET_DIR)" < goruntime-boottime-over-monotonic.diff
 +endif
  
  default: $(DESTDIR)/libwg-go.so
  
  $(GRADLE_USER_HOME)/caches/golang/$(GO_TARBALL):
- 	mkdir -p "$(dir $@)"
+-	mkdir -p "$(dir $@)"
 -	flock "$@.lock" -c ' \
-+	$(LOCK) ' \
- 	[ -f "$@" ] && exit 0; \
- 	curl -o "$@.tmp" "https://dl.google.com/go/$(GO_TARBALL)" && \
- 	echo "$(GO_HASH_$(GO_PLATFORM))  $@.tmp" | sha256sum -c && \
-@@ -39,9 +66,9 @@ $(GRADLE_USER_HOME)/caches/golang/$(GO_TARBALL):
+-	[ -f "$@" ] && exit 0; \
+-	curl -o "$@.tmp" "https://dl.google.com/go/$(GO_TARBALL)" && \
+-	echo "$(GO_HASH_$(GO_PLATFORM))  $@.tmp" | sha256sum -c && \
+-	mv "$@.tmp" "$@"'
++	mkdir -p "$(AWG_TARGET_DIR)"
++	$(LOCK) \
++	if [ -f "$(AWG_TARGET)" ]; then exit 0; fi; \
++	curl -o "$(AWG_TARGET).tmp" "https://dl.google.com/go/$(GO_TARBALL)" && \
++	echo "$(GO_HASH_$(GO_PLATFORM))  $(AWG_TARGET).tmp" | sha256sum -c && \
++	mv "$(AWG_TARGET).tmp" "$(AWG_TARGET)"
  
- $(BUILDDIR)/go-$(GO_VERSION)/.prepared: $(GRADLE_USER_HOME)/caches/golang/$(GO_TARBALL)
- 	mkdir -p "$(dir $@)"
+-$(BUILDDIR)/go-$(GO_VERSION)/.prepared: $(GRADLE_USER_HOME)/caches/golang/$(GO_TARBALL)
+-	mkdir -p "$(dir $@)"
 -	flock "$@.lock" -c ' \
-+	$(LOCK) ' \
- 	[ -f "$@" ] && exit 0; \
+-	[ -f "$@" ] && exit 0; \
 -	tar -C "$(dir $@)" --strip-components=1 -xzf "$^" && \
+-	patch -p1 -f -N -r- -d "$(dir $@)" < goruntime-boottime-over-monotonic.diff && \
+-	touch "$@"'
++$(BUILDDIR)/go-$(GO_VERSION)/.prepared: $(GRADLE_USER_HOME)/caches/golang/$(GO_TARBALL) Makefile goruntime-boottime-over-monotonic.diff
++	mkdir -p "$(AWG_TARGET_DIR)"
++	$(LOCK) \
++	if [ -f "$(AWG_TARGET)" ] && [ -f "$(AWG_TARGET_DIR)/src/runtime/sys_linux_amd64.s" ] && [ ! Makefile -nt "$(AWG_TARGET)" ] && [ ! goruntime-boottime-over-monotonic.diff -nt "$(AWG_TARGET)" ] && [ ! "$(AWG_GO_ARCHIVE)" -nt "$(AWG_TARGET)" ]; then exit 0; fi; \
 +	$(EXTRACT_GO) && \
- 	patch -p1 -f -N -r- -d "$(dir $@)" < goruntime-boottime-over-monotonic.diff && \
- 	touch "$@"'
++	$(PATCH_GO) && \
++	touch "$(AWG_TARGET)"
  
+ $(DESTDIR)/libwg-go.so: export PATH := $(BUILDDIR)/go-$(GO_VERSION)/bin/:$(PATH)
+ $(DESTDIR)/libwg-go.so: $(BUILDDIR)/go-$(GO_VERSION)/.prepared go.mod
