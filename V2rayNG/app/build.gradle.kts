@@ -1040,9 +1040,21 @@ val awgBuiltAar = awgSubmoduleDir.resolve("tunnel/build/outputs/aar/tunnel-relea
  * Apply amneziawg-windows.patch (repository root) to the pinned
  * amneziawg-android checkout: Windows host-compiler selection for elf-cleaner,
  * plus portable locking and a Windows Go toolchain download in libwg-go.
- * Idempotent — a reverse check first reports "already applied"; otherwise a
- * forward check must succeed or the build stops with git's own diagnostic
- * instead of failing later inside CMake/make.
+ *
+ * Deterministic and idempotent on every host:
+ *  - git is handed an LF copy of the patch and the touched files are
+ *    normalized to LF first, so a core.autocrlf checkout (Git for Windows
+ *    default; this repository ships no .gitattributes) cannot fail the byte
+ *    comparison on line endings alone;
+ *  - a checkout already carrying THIS patch is recognized by the reverse
+ *    check first and left untouched — never applied twice;
+ *  - a checkout that is neither pristine nor carrying this patch (for
+ *    example after the patch is revised in place while an earlier
+ *    version's edits remain) gets exactly the touched files
+ *    restored from the submodule's own index — the pinned content, never a
+ *    new revision — after which the forward check must pass;
+ *  - every failure stops the build with git's own diagnostic; no native
+ *    build step is ever skipped and the pinned revision is never changed.
  */
 fun applyAwgWindowsPatch(submoduleDir: File) {
     val patchFile = repoRootDir.resolve("amneziawg-windows.patch")
@@ -1056,15 +1068,64 @@ fun applyAwgWindowsPatch(submoduleDir: File) {
         val output = process.inputStream.bufferedReader().readText()
         return process.waitFor() to output
     }
-    val (reverseOk, _) = git("apply", "--reverse", "--check", patchFile.absolutePath)
-    if (reverseOk == 0) return // already applied on a previous run
-    val (forwardOk, output) = git("apply", "--check", patchFile.absolutePath)
-    if (forwardOk != 0) {
-        throw GradleException(
-            "amneziawg-windows.patch does not apply to the pinned amneziawg-android checkout:\n" + output
-        )
+    // The files this patch touches, taken from the patch itself so the two
+    // stay in sync if the patch ever gains or drops a file.
+    val patchedPaths = patchFile.readLines()
+        .filter { it.startsWith("+++ b/") }
+        .map { it.removePrefix("+++ b/") }
+    if (patchedPaths.isEmpty()) {
+        throw GradleException("${patchFile.name} contains no +++ b/ file headers")
     }
-    val (applied, applyOutput) = git("apply", patchFile.absolutePath)
+    // Hand git an LF copy of the patch: the same autocrlf checkout that
+    // affects the submodule can hold the patch file itself with CRLF. A
+    // unique temp name keeps concurrent builds from sharing one file; it is
+    // removed when the (daemon) JVM exits.
+    val lfPatch = File.createTempFile("amneziawg-windows", ".patch").apply {
+        writeText(patchFile.readText(Charsets.UTF_8).replace("\r\n", "\n"), Charsets.UTF_8)
+        deleteOnExit()
+    }
+    // Normalize the touched files to LF in place — rewritten only when a CR
+    // is present (a byte-for-byte no-op on the LF trees that CI and Linux
+    // use), content otherwise untouched.
+    for (relative in patchedPaths) {
+        val target = submoduleDir.resolve(relative)
+        if (!target.isFile) continue
+        val text = target.readText(Charsets.UTF_8)
+        if (text.contains('\r')) {
+            target.writeText(text.replace("\r\n", "\n"), Charsets.UTF_8)
+        }
+    }
+    val (reverseOk, _) = git("apply", "--reverse", "--check", lfPatch.absolutePath)
+    if (reverseOk == 0) return // already applied on a previous run
+    val (forwardOk, forwardOutput) = git("apply", "--check", lfPatch.absolutePath)
+    if (forwardOk != 0) {
+        // Neither direction matches: the working tree is neither the pristine
+        // pin nor this patch — confirmed. How it got there is not statically
+        // provable; a likely explanation is an EARLIER version of this patch
+        // left applied by a previous build (the patch is revised in place, so
+        // its reverse check cannot recognize older edits).
+        // Restore exactly the touched files from the submodule's own index —
+        // the pinned content, never a different revision — writing canonical
+        // LF bytes, then require the forward check to pass before applying.
+        val (restored, restoreOutput) = git(
+            "-c", "core.autocrlf=false", "checkout", "--", *patchedPaths.toTypedArray()
+        )
+        if (restored != 0) {
+            throw GradleException(
+                "amneziawg-windows.patch does not apply to the pinned amneziawg-android checkout " +
+                    "and the pinned files could not be restored:\n" + forwardOutput + restoreOutput
+            )
+        }
+        val (recheckOk, recheckOutput) = git("apply", "--check", lfPatch.absolutePath)
+        if (recheckOk != 0) {
+            throw GradleException(
+                "amneziawg-windows.patch does not apply to the pinned amneziawg-android checkout " +
+                    "even after restoring the pinned file contents (is the submodule checkout " +
+                    "at the pinned revision?):\n" + recheckOutput
+            )
+        }
+    }
+    val (applied, applyOutput) = git("apply", lfPatch.absolutePath)
     if (applied != 0) {
         throw GradleException("failed to apply amneziawg-windows.patch:\n" + applyOutput)
     }
