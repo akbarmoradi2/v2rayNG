@@ -1,0 +1,109 @@
+diff --git a/tunnel/tools/CMakeLists.txt b/tunnel/tools/CMakeLists.txt
+index 8557c5ab..6cd59ff1 100644
+--- a/tunnel/tools/CMakeLists.txt
++++ b/tunnel/tools/CMakeLists.txt
+@@ -32,15 +32,30 @@ add_custom_target(libwg-go.so WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/lib
+     BUILDDIR=${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/../generated-src
+ )
+ 
+-# Strip unwanted ELF sections to prevent DT_FLAGS_1 warnings on old Android versions
++# Strip unwanted ELF sections to prevent DT_FLAGS_1 warnings on old Android versions.
++# elf-cleaner is a host tool: it must run on the build machine after the Android
++# binaries are linked. Unix keeps the historical `cc`; Windows selects a host
++# compiler from PATH (the NDK clang targets Android and cannot produce a host
++# executable), and when no host compiler exists only this cosmetic post-processing
++# is skipped with a status message - libwg.so, libwg-quick.so and libwg-go.so are
++# still built exactly as before.
+ file(GLOB ELF_CLEANER_SOURCES elf-cleaner/*.c elf-cleaner/*.cpp)
+-add_custom_target(elf-cleaner COMMENT "Building elf-cleaner" VERBATIM COMMAND cc
+-        -O2 -DPACKAGE_NAME="elf-cleaner" -DPACKAGE_VERSION="" -DCOPYRIGHT=""
+-        -o "${CMAKE_CURRENT_BINARY_DIR}/elf-cleaner" ${ELF_CLEANER_SOURCES}
+-)
+-add_custom_command(TARGET libwg.so POST_BUILD VERBATIM COMMAND "${CMAKE_CURRENT_BINARY_DIR}/elf-cleaner"
+-        --api-level "${ANDROID_NATIVE_API_LEVEL}" "$<TARGET_FILE:libwg.so>")
+-add_dependencies(libwg.so elf-cleaner)
+-add_custom_command(TARGET libwg-quick.so POST_BUILD VERBATIM COMMAND "${CMAKE_CURRENT_BINARY_DIR}/elf-cleaner"
+-        --api-level "${ANDROID_NATIVE_API_LEVEL}" "$<TARGET_FILE:libwg-quick.so>")
+-add_dependencies(libwg-quick.so elf-cleaner)
++if(WIN32)
++    find_program(AWG_HOST_C_COMPILER NAMES cc clang gcc)
++else()
++    set(AWG_HOST_C_COMPILER cc)
++endif()
++if(AWG_HOST_C_COMPILER)
++    add_custom_target(elf-cleaner COMMENT \"Building elf-cleaner\" VERBATIM COMMAND ${AWG_HOST_C_COMPILER}
++            -O2 -DPACKAGE_NAME=\"elf-cleaner\" -DPACKAGE_VERSION=\"\" -DCOPYRIGHT=\"\"
++            -o \"${CMAKE_CURRENT_BINARY_DIR}/elf-cleaner\" ${ELF_CLEANER_SOURCES}
++    )
++    add_custom_command(TARGET libwg.so POST_BUILD VERBATIM COMMAND \"${CMAKE_CURRENT_BINARY_DIR}/elf-cleaner\"
++            --api-level \"${ANDROID_NATIVE_API_LEVEL}\" \"$<TARGET_FILE:libwg.so>\")
++    add_dependencies(libwg.so elf-cleaner)
++    add_custom_command(TARGET libwg-quick.so POST_BUILD VERBATIM COMMAND \"${CMAKE_CURRENT_BINARY_DIR}/elf-cleaner\"
++            --api-level \"${ANDROID_NATIVE_API_LEVEL}\" \"$<TARGET_FILE:libwg-quick.so>\")
++    add_dependencies(libwg-quick.so elf-cleaner)
++else()
++    message(STATUS \"AmneziaWG: no host C compiler found; skipping elf-cleaner post-processing (libwg.so and libwg-quick.so are still built)\")
++endif()
+diff --git a/tunnel/tools/libwg-go/Makefile b/tunnel/tools/libwg-go/Makefile
+index 9b9c081f..3021d169 100644
+--- a/tunnel/tools/libwg-go/Makefile
++++ b/tunnel/tools/libwg-go/Makefile
+@@ -21,17 +21,44 @@ export GOOS := android
+ export CGO_ENABLED := 1
+ 
+ GO_VERSION := 1.24.2
+-GO_PLATFORM := $(shell uname -s | tr '[:upper:]' '[:lower:]')-$(NDK_GO_ARCH_MAP_$(shell uname -m))
++# Git Bash/MSYS uname -s reports e.g. MINGW64_NT-10.0-19045; the host Go
++# toolchain that runs the build on Windows is the windows-amd64 one.
++UNAME_S := $(shell uname -s | tr '[:upper:]' '[:lower:]')
++ifneq (,$(filter msys% mingw% cygwin%,$(UNAME_S)))
++GO_HOST_OS := windows
++else
++GO_HOST_OS := $(UNAME_S)
++endif
++GO_PLATFORM := $(GO_HOST_OS)-$(NDK_GO_ARCH_MAP_$(shell uname -m))
++ifeq ($(GO_HOST_OS),windows)
++# Go publishes Windows host archives as .zip only (no .tar.gz).
++GO_TARBALL := go$(GO_VERSION).$(GO_PLATFORM).zip
++else
+ GO_TARBALL := go$(GO_VERSION).$(GO_PLATFORM).tar.gz
++endif
+ GO_HASH_darwin-amd64 := 238d9c065d09ff6af229d2e3b8b5e85e688318d69f4006fb85a96e41c216ea83
+ GO_HASH_darwin-arm64 := b70f8b3c5b4ccb0ad4ffa5ee91cd38075df20fdbd953a1daedd47f50fbcff47a
+ GO_HASH_linux-amd64 := 68097bd680839cbc9d464a0edce4f7c333975e27a90246890e9f1078c7e702ad
++# From https://go.dev/dl/?mode=json&include=all for go1.24.2.windows-amd64.zip.
++GO_HASH_windows-amd64 := 29c553aabee0743e2ffa3e9fa0cda00ef3b3cc4ff0bc92007f31f80fd69892e1
++# flock(1) is util-linux only and absent on Windows. It only guards against
++# concurrent make invocations of the same rule; the Gradle build runs make once
++# per ABI, so there the same recipe runs unlocked through the shell's eval.
++HAVE_FLOCK := $(shell command -v flock 2>/dev/null)
++LOCK = $(if $(HAVE_FLOCK),flock "$@.lock" -c,eval)
++# Windows: the Go archive unpacks to a top-level go/ directory; System32 tar is
++# bsdtar, which reads zip archives (Git Bash's GNU tar cannot).
++ifeq ($(GO_HOST_OS),windows)
++EXTRACT_GO = rm -rf "$(dir $@)" "$(dir $@)../.go-$(GO_VERSION).unpack" && mkdir -p "$(dir $@)../.go-$(GO_VERSION).unpack" && /c/Windows/System32/tar.exe -C "$(dir $@)../.go-$(GO_VERSION).unpack" -xf "$^" && mv "$(dir $@)../.go-$(GO_VERSION).unpack/go" "$(dir $@)" && rmdir "$(dir $@)../.go-$(GO_VERSION).unpack"
++else
++EXTRACT_GO = tar -C "$(dir $@)" --strip-components=1 -xzf "$^"
++endif
+ 
+ default: $(DESTDIR)/libwg-go.so
+ 
+ $(GRADLE_USER_HOME)/caches/golang/$(GO_TARBALL):
+ 	mkdir -p "$(dir $@)"
+-	flock "$@.lock" -c ' \
++	$(LOCK) ' \
+ 	[ -f "$@" ] && exit 0; \
+ 	curl -o "$@.tmp" "https://dl.google.com/go/$(GO_TARBALL)" && \
+ 	echo "$(GO_HASH_$(GO_PLATFORM))  $@.tmp" | sha256sum -c && \
+@@ -39,9 +66,9 @@ $(GRADLE_USER_HOME)/caches/golang/$(GO_TARBALL):
+ 
+ $(BUILDDIR)/go-$(GO_VERSION)/.prepared: $(GRADLE_USER_HOME)/caches/golang/$(GO_TARBALL)
+ 	mkdir -p "$(dir $@)"
+-	flock "$@.lock" -c ' \
++	$(LOCK) ' \
+ 	[ -f "$@" ] && exit 0; \
+-	tar -C "$(dir $@)" --strip-components=1 -xzf "$^" && \
++	$(EXTRACT_GO) && \
+ 	patch -p1 -f -N -r- -d "$(dir $@)" < goruntime-boottime-over-monotonic.diff && \
+ 	touch "$@"'
+ 
