@@ -33,18 +33,18 @@ index 8557c5ab..0b9df566 100644
 +    set(AWG_HOST_C_COMPILER cc)
 +endif()
 +if(AWG_HOST_C_COMPILER)
-+    add_custom_target(elf-cleaner COMMENT \"Building elf-cleaner\" VERBATIM COMMAND ${AWG_HOST_C_COMPILER}
-+            -O2 -DPACKAGE_NAME=\"elf-cleaner\" -DPACKAGE_VERSION=\"\" -DCOPYRIGHT=\"\"
-+            -o \"${CMAKE_CURRENT_BINARY_DIR}/elf-cleaner\" ${ELF_CLEANER_SOURCES}
++    add_custom_target(elf-cleaner COMMENT "Building elf-cleaner" VERBATIM COMMAND ${AWG_HOST_C_COMPILER}
++            -O2 -DPACKAGE_NAME="elf-cleaner" -DPACKAGE_VERSION="" -DCOPYRIGHT=""
++            -o "${CMAKE_CURRENT_BINARY_DIR}/elf-cleaner" ${ELF_CLEANER_SOURCES}
 +    )
-+    add_custom_command(TARGET libwg.so POST_BUILD VERBATIM COMMAND \"${CMAKE_CURRENT_BINARY_DIR}/elf-cleaner\"
-+            --api-level \"${ANDROID_NATIVE_API_LEVEL}\" \"$<TARGET_FILE:libwg.so>\")
++    add_custom_command(TARGET libwg.so POST_BUILD VERBATIM COMMAND "${CMAKE_CURRENT_BINARY_DIR}/elf-cleaner"
++            --api-level "${ANDROID_NATIVE_API_LEVEL}" "$<TARGET_FILE:libwg.so>")
 +    add_dependencies(libwg.so elf-cleaner)
-+    add_custom_command(TARGET libwg-quick.so POST_BUILD VERBATIM COMMAND \"${CMAKE_CURRENT_BINARY_DIR}/elf-cleaner\"
-+            --api-level \"${ANDROID_NATIVE_API_LEVEL}\" \"$<TARGET_FILE:libwg-quick.so>\")
++    add_custom_command(TARGET libwg-quick.so POST_BUILD VERBATIM COMMAND "${CMAKE_CURRENT_BINARY_DIR}/elf-cleaner"
++            --api-level "${ANDROID_NATIVE_API_LEVEL}" "$<TARGET_FILE:libwg-quick.so>")
 +    add_dependencies(libwg-quick.so elf-cleaner)
 +else()
-+    message(STATUS \"AmneziaWG: no host C compiler found; skipping elf-cleaner post-processing (libwg.so and libwg-quick.so are still built)\")
++    message(STATUS "AmneziaWG: no host C compiler found; skipping elf-cleaner post-processing (libwg.so and libwg-quick.so are still built)")
 +endif()
 diff --git a/tunnel/tools/libwg-go/Makefile b/tunnel/tools/libwg-go/Makefile
 index 9b9c081f..3021d169 100644
