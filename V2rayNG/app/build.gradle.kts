@@ -1194,14 +1194,32 @@ val buildAwgTunnelAar by tasks.registering(Exec::class) {
     doLast {
         val taskLog = awgSubmoduleDir.resolve("awg-build-task.log")
         val logTail = if (taskLog.isFile) {
-            taskLog.readLines().takeLast(40).joinToString("\n")
+            val lines = taskLog.readLines()
+            // Preserve the full CMake diagnostic: every "CMake Error" block of
+            // the nested build carries the file path and line number, which the
+            // 40-line tail below no longer reaches once Java stack frames fill
+            // it. Prepending the blocks keeps them in the thrown message (and
+            // therefore in CI annotations that pattern-match this message)
+            // without touching any workflow.
+            val cmakeErrors = buildString {
+                var i = 0
+                while (i < lines.size) {
+                    if (lines[i].contains("CMake Error")) {
+                        val start = i
+                        while (i < lines.size && (i == start || lines[i].isNotBlank())) i++
+                        appendLine(lines.subList(start, i).joinToString("\n"))
+                    } else i++
+                }
+            }
+            val tail = lines.takeLast(40).joinToString("\n")
+            if (cmakeErrors.isEmpty()) tail else cmakeErrors + tail
         } else {
             "(no build log produced)"
         }
         if (!isValidAwgAar(awgBuiltAar)) {
             throw GradleException(
                 "AmneziaWG tunnel build failed; no valid AAR at $awgBuiltAar. " +
-                    "Last lines of the submodule build:\n$logTail"
+                    "Submodule build log (CMake errors first, then the last lines):\n$logTail"
             )
         }
         logger.lifecycle("AmneziaWG submodule build log tail:\n${logTail.lines().takeLast(5).joinToString("\n")}")
